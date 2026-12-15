@@ -1,0 +1,24 @@
+[package]
+name = "lh-perceive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "LiteHands perception: all-monitor capture, idle snapshots, active video segments (T1466 WS2, sub-ws2-perception.md)"
+
+[dependencies]
+lh-log = { path = "../lh-log" }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(windows)'.dependencies]
+# Same crate family LiteRec uses for enumeration/targeting (windows-sys 0.59).
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

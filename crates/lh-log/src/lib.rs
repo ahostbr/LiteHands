@@ -46,6 +46,9 @@ pub mod events {
     pub const MODE_IDLE: &str = "mode_idle";
     pub const MODE_VIDEO: &str = "mode_video";
     pub const FRAME: &str = "frame";
+    /// WS2 addition (sub-ws2-perception.md negative path): a monitor
+    /// disappeared mid-run; capture continues on the rest.
+    pub const MONITOR_LOST: &str = "monitor_lost";
     pub const REQUEST: &str = "request";
     pub const FIRST_TOKEN: &str = "first_token";
     pub const TURN_END: &str = "turn_end";
