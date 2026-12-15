@@ -1,0 +1,541 @@
+//! T5.4 local control API: LiteHands listens on 127.0.0.1 (default 7480)
+//! with a bearer token in `%LOCALAPPDATA%\LiteHands\token`.
+//!
+//! Routes: `POST /task`, `POST /halt`, `GET /state`, `GET /events` (SSE
+//! streaming lh-log lines). Both the Tauri UI and LiteSuite use this API.
+//!
+//! Hand-rolled on purpose: four fixed routes, no framework dependency
+//! (every dependency is an obstacle). Requests are read with
+//! Content-Length only; `Transfer-Encoding: chunked` gets an honest 501.
+//! The accept loop is non-blocking + polled so `stop()` is responsive.
+//!
+//! The task handler is injected and MUST be non-blocking (the app shell
+//! runs [`crate::agent::AgentLoop::run_task`] on its own worker); a handler
+//! that blocks would stall the API for every other caller.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use lh_act::safety::Safety;
+use lh_log::Log;
+use serde_json::json;
+
+pub const DEFAULT_PORT: u16 = 7480;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// (task_id, transcript) → Result<(), String>. Must return immediately;
+/// the handler owns task threading (D10: one task at a time is the loop's).
+pub type TaskHandler = Arc<dyn Fn(String, String) -> Result<(), String> + Send + Sync>;
+
+pub struct ControlApi {
+    port: u16,
+    token_path: PathBuf,
+    token: String,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlApi {
+    /// Bind 127.0.0.1, load-or-create the token, spawn the accept thread.
+    /// `port: 0` picks an ephemeral port (tests); `token_path: None` uses
+    /// `%LOCALAPPDATA%\LiteHands\token`.
+    pub fn start(
+        log: Arc<Log>,
+        safety: Arc<Safety>,
+        task_handler: TaskHandler,
+        port: u16,
+        token_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("control api bind: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("control api nonblocking: {e}"))?;
+        let actual_port = listener
+            .local_addr()
+            .map_err(|e| format!("control api local_addr: {e}"))?
+            .port();
+
+        let token_path = token_path.unwrap_or_else(default_token_path);
+        let token = load_or_create_token(&token_path)?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let token_field = token.clone(); // ServerState takes ownership below
+        let state = Arc::new(ServerState {
+            log,
+            safety,
+            task_handler,
+            token,
+            port: actual_port,
+            shutdown: shutdown.clone(),
+        });
+        let handle = std::thread::Builder::new()
+            .name("lh-control-api".into())
+            .spawn(move || accept_loop(listener, state))
+            .map_err(|e| format!("control api thread: {e}"))?;
+
+        Ok(Self {
+            port: actual_port,
+            token_path,
+            token: token_field,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn token_path(&self) -> &Path {
+        &self.token_path
+    }
+
+    /// Signal the accept loop to stop and join it.
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ControlApi {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ServerState {
+    log: Arc<Log>,
+    safety: Arc<Safety>,
+    task_handler: TaskHandler,
+    token: String,
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+}
+
+fn default_token_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("LiteHands-test"));
+    base.join("LiteHands").join("token")
+}
+
+/// Load the token or create one (32 hex chars, uuid v7 — local randomness
+/// is enough for a loopback API whose file lives in the user's profile).
+fn load_or_create_token(path: &Path) -> Result<String, String> {
+    if path.is_file() {
+        let token = std::fs::read_to_string(path)
+            .map_err(|e| format!("token file {}: {e}", path.display()))?;
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("token dir {}: {e}", parent.display()))?;
+    }
+    let token = uuid::Uuid::now_v7().simple().to_string();
+    std::fs::write(path, token.as_bytes())
+        .map_err(|e| format!("token file {}: {e}", path.display()))?;
+    Ok(token)
+}
+
+fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
+    loop {
+        if state.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = handle_connection(stream, &state);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(POLL);
+            }
+            Err(e) => {
+                eprintln!("lh-control-api accept: {e}");
+                return;
+            }
+        }
+    }
+}
+
+/// What a parsed request turned out to be.
+enum Parsed {
+    /// Client closed before sending anything.
+    Closed,
+    Chunked,
+    TooLarge,
+    Request { method: String, path: String, body: Vec<u8>, authorized: bool },
+}
+
+fn read_request(stream: &mut TcpStream, token: &str) -> Result<Parsed, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        match stream.read(&mut b) {
+            Ok(0) => return Ok(Parsed::Closed),
+            Ok(_) => buf.push(b[0]),
+            Err(e) => return Err(format!("read head: {e}")),
+        }
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("request head too large".into());
+        }
+    }
+    let head_end = buf.len();
+    // The request line keeps its case (methods are matched uppercase);
+    // header NAMES are lowercased for robust matching (hyper-style clients).
+    let head_raw = String::from_utf8_lossy(&buf[..head_end]);
+    let head = head_raw.to_lowercase();
+    let mut raw_lines = head_raw.lines();
+    let request_line = raw_lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+
+    let mut content_length = 0usize;
+    let mut chunked = false;
+    let mut authorized = false;
+    for line in head.lines().skip(1) {
+        if let Some(v) = line.strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+        } else if line.starts_with("transfer-encoding:") && line.contains("chunked") {
+            chunked = true;
+        } else if let Some(v) = line.strip_prefix("authorization:") {
+            if let Some(tok) = v.trim().strip_prefix("bearer ") {
+                authorized = tok.trim() == token;
+            }
+        }
+    }
+    if chunked {
+        return Ok(Parsed::Chunked);
+    }
+    if content_length > MAX_BODY_BYTES {
+        return Ok(Parsed::TooLarge);
+    }
+    let mut body = vec![0u8; content_length];
+    stream.read_exact(&mut body).map_err(|e| format!("read body: {e}"))?;
+    Ok(Parsed::Request { method, path, body, authorized })
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<(), String> {
+    let parsed = read_request(&mut stream, &state.token)?;
+    let (method, path, body, authorized) = match parsed {
+        Parsed::Closed => return Ok(()),
+        Parsed::Chunked => {
+            return respond(&mut stream, 501, &json!({ "error": "chunked requests are not accepted" }))
+        }
+        Parsed::TooLarge => {
+            return respond(&mut stream, 413, &json!({ "error": "body exceeds 1 MiB" }))
+        }
+        Parsed::Request { method, path, body, authorized } => (method, path, body, authorized),
+    };
+
+    // Auth gate: every route, including /state and the SSE stream.
+    if !authorized {
+        return respond(&mut stream, 401, &json!({ "error": "unauthorized" }));
+    }
+
+    let result = match (method.as_str(), path.as_str()) {
+        ("POST", "/task") => route_task(&mut stream, state, &body),
+        ("POST", "/halt") => {
+            let already = state.safety.is_halted();
+            let _ = state.safety.halt("control-api");
+            respond(&mut stream, 200, &json!({ "ok": true, "halted": true, "already_halted": already }))
+        }
+        ("GET", "/state") => respond(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "halted": state.safety.is_halted(),
+                "port": state.port,
+                "log_path": state.log.path().display().to_string(),
+            }),
+        ),
+        ("GET", "/events") => route_events(&mut stream, state),
+        _ => respond(&mut stream, 404, &json!({ "error": "not found" })),
+    };
+    // Route-level errors still deserve an answer, not a dead socket.
+    if let Err(e) = result {
+        let _ = respond(&mut stream, 400, &json!({ "error": e }));
+    }
+    Ok(())
+}
+
+fn route_task(stream: &mut TcpStream, state: &ServerState, body: &[u8]) -> Result<(), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("task body is not JSON: {e}"))?;
+    let transcript = parsed
+        .get("transcript")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "task body needs \"transcript\"".to_string())?;
+    let task_id = parsed
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    // The handler must be non-blocking; its error becomes the answer.
+    match (state.task_handler)(task_id.clone(), transcript.to_string()) {
+        Ok(()) => respond(stream, 200, &json!({ "ok": true, "task_id": task_id })),
+        Err(e) => respond(stream, 500, &json!({ "ok": false, "error": e })),
+    }
+}
+
+/// SSE: stream lh-log lines appended from now on (live tail, not history).
+fn route_events(stream: &mut TcpStream, state: &ServerState) -> Result<(), String> {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).map_err(|e| format!("sse head: {e}"))?;
+    stream.flush().ok();
+    let mut offset = std::fs::metadata(state.log.path()).map(|m| m.len()).unwrap_or(0);
+    let mut buf = String::new();
+    loop {
+        if state.shutdown.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let new_len =
+            std::fs::metadata(state.log.path()).map(|m| m.len()).unwrap_or(0);
+        if new_len > offset {
+            use std::io::Seek;
+            let mut file =
+                std::fs::File::open(state.log.path()).map_err(|e| format!("sse open: {e}"))?;
+            file.seek(std::io::SeekFrom::Start(offset))
+                .map_err(|e| format!("sse seek: {e}"))?;
+            let mut chunk = Vec::new();
+            file.read_to_end(&mut chunk).ok();
+            offset = new_len;
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            // Emit whole lines only.
+            while let Some(pos) = buf.find('\n') {
+                let line: String = buf.drain(..=pos).collect();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    continue;
+                }
+                let frame = format!("data: {line}\n\n");
+                if stream.write_all(frame.as_bytes()).is_err() {
+                    return Ok(()); // client gone
+                }
+                let _ = stream.flush();
+            }
+        } else {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: u16, body: &serde_json::Value) -> Result<(), String> {
+    let body = body.to_string();
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "OK",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("respond: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_log::Stage;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn token_is_created_once_and_reused() {
+        let dir = std::env::temp_dir().join("lh-agent-control-token");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("token");
+        let first = load_or_create_token(&path).unwrap();
+        assert_eq!(first.len(), 32, "32 hex chars");
+        let second = load_or_create_token(&path).unwrap();
+        assert_eq!(first, second, "stable across calls");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal HTTP/1.1 client: one request, read to EOF (server closes).
+    fn http(port: u16, request_line: &str, token: Option<&str>, body: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "{request_line}\r\nHost: 127.0.0.1\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let resp = String::from_utf8_lossy(&resp).to_string();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, body.to_string())
+    }
+
+    fn start_test_api(
+        tag: &str,
+    ) -> (
+        Arc<Log>,
+        Arc<Safety>,
+        Arc<Mutex<Vec<(String, String)>>>,
+        ControlApi,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("lh-agent-control-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("control-test", &dir).unwrap());
+        let safety = Safety::new(log.clone(), Some("t-control".into()));
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let calls2 = calls.clone();
+        let handler: TaskHandler = Arc::new(move |id, transcript| {
+            calls2.lock().unwrap().push((id, transcript));
+            Ok(())
+        });
+        let api =
+            ControlApi::start(log.clone(), safety.clone(), handler, 0, Some(dir.join("token")))
+                .unwrap();
+        (log, safety, calls, api, dir)
+    }
+
+    /// The spec's curl checks, automated: /state JSON, wrong-token 401,
+    /// /task reaches the handler, /halt logs a halt line, unknown → 404.
+    #[test]
+    fn routes_answer_with_auth_and_halt_logs() {
+        let (log, safety, calls, mut api, dir) = start_test_api("routes");
+        let port = api.port();
+        let token = api.token().to_string();
+
+        // GET /state with the right token: 200 JSON.
+        let (status, body) = http(port, "GET /state HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(parsed["port"], json!(port));
+        assert!(parsed["log_path"].is_string());
+
+        // Wrong token: 401 (the spec's negative). No token: also 401.
+        let (status, _) = http(port, "GET /state HTTP/1.1", Some("wrong-token"), "");
+        assert_eq!(status, 401);
+        let (status, _) = http(port, "GET /state HTTP/1.1", None, "");
+        assert_eq!(status, 401);
+
+        // POST /task reaches the handler with (task_id, transcript).
+        let (status, body) = http(
+            port,
+            "POST /task HTTP/1.1",
+            Some(&token),
+            r#"{"task_id":"t-1","transcript":"hello"}"#,
+        );
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task_id"], json!("t-1"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("t-1".to_string(), "hello".to_string())]
+        );
+
+        // POST /task without a transcript: 400, not a dead socket.
+        let (status, _) = http(port, "POST /task HTTP/1.1", Some(&token), "{}");
+        assert_eq!(status, 400);
+
+        // Unknown route: 404.
+        let (status, _) = http(port, "GET /nope HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 404);
+
+        // POST /halt: 200, safety halted, and a halt line in the log.
+        let (status, body) = http(port, "POST /halt HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["halted"], json!(true));
+        assert!(safety.is_halted());
+        let log_text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(log_text.contains("halt"), "halt line in log: {log_text}");
+
+        api.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SSE /events: frames new lh-log lines as `data:` records.
+    #[test]
+    fn sse_events_streams_new_log_lines() {
+        let (log, _safety, _calls, mut api, dir) = start_test_api("sse");
+        let port = api.port();
+        let token = api.token().to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        // Let the server enter its tail loop, then emit a line after it.
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = log.emit(Stage::Task, "sse-probe", json!({ "n": 7 }));
+        let mut acc = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.contains("sse-probe") {
+                        break;
+                    }
+                }
+                Err(_) => break, // read timeout: the line never arrived
+            }
+        }
+        assert!(acc.contains("data: "), "sse framing present: {}", &acc[..acc.len().min(120)]);
+        assert!(acc.contains("sse-probe"), "log line streamed: {acc}");
+        api.stop();
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

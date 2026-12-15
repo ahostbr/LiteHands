@@ -69,6 +69,18 @@ impl ActionRunner {
         let _ = self.confirm_tx.try_send(true);
     }
 
+    /// The "wait" side, public for the agent loop (T5.1): tools that are not
+    /// input actions (run_command, open_app, open_url, write_file) gate on
+    /// Confirm through this — log confirm_wait, block until yes or halt.
+    pub fn wait_for_confirm(&self) -> Result<(), String> {
+        if self.mode() == Mode::Confirm {
+            self.confirm_wait()
+        } else {
+            self.safety.check()?;
+            Ok(())
+        }
+    }
+
     fn log_act(&self, event: &str, data: serde_json::Value) -> Result<(), String> {
         let result = match &self.task_id {
             Some(task_id) => self.log.emit_task(task_id, Stage::Act, event, data),
