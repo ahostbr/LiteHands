@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/lh-log"]
+
+# The litetui-backends entry below is inert until a member references it
+# (first consumer arrives with WS2+); keep cargo quiet about it in the
+# meantime rather than warning on every build.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+# litetui-backends (WS0, LiteTUI Rust port) is a path dependency "for now"
+# (Sentinel, msg ce257920), until WS0 merges and this becomes a git dependency.
+# No WS1 crate consumes it yet; the entry stays inert until the first consumer
+# (WS2+) references it with `litetui-backends = { workspace = true }`.
+# The path is RELATIVE on purpose: committed manifests carry no machine-absolute
+# paths (public-repo rule, master.md "Rules every builder follows").
+[workspace.dependencies]
+litetui-backends = { path = "../.scratch/T1466-ws0/rust/litetui-backends" }

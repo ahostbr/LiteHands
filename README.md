@@ -1,0 +1,38 @@
+# LiteHands
+
+Local, open-source screen + voice computer-use (T1466). The offline answer to
+Skydive: screenshots/video of the monitors to a local VLM, point/click/type and
+command actions, voice in the loop.
+
+**This repo is LOCAL ONLY.** No public GitHub repository exists until Ryan says
+so (T1466 decision D1). Do not push.
+
+## Layout (phase 1, as landed by WS1)
+
+- `crates/lh-log` — the event log: one JSON line per event to
+  `%LOCALAPPDATA%\LiteHands\logs\<date>.jsonl`. WS2-5 emit to this schema.
+- `harness/` — headless task-suite runner (`harness run --suite v1`), suite v1
+  task definitions, fixtures, `baseline.toml`, receipts.
+
+Later workstreams add `crates/lh-perceive`, `crates/lh-act`, `crates/lh-voice`,
+`crates/lh-agent`, and `app/` (Tauri). They are deliberately NOT scaffolded here
+yet — no speculative crates.
+
+The model-backend crate (`litetui-backends`) lives in the LiteTUI Rust port and
+is wired as a workspace path dependency (see root `Cargo.toml`); no WS1 crate
+consumes it yet.
+
+## Tests
+
+```
+cargo test -p lh-log -p harness
+```
+
+Touched-crate tests only during development; never a full-suite run.
+
+## Rules
+
+- No model engine is started, stopped, or loaded by harness code or tests.
+- No keys, tokens, or machine-absolute paths in committed files.
+- Suite outcomes are checked on disk or by geometry — never from the model's
+  own words alone (sub-ws1-harness.md).
