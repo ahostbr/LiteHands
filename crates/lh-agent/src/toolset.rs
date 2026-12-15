@@ -268,8 +268,8 @@ mod tests {
         let log = Arc::new(Log::open_at("toolset-test", &dir).unwrap());
         let backend = Arc::new(RecordingBackend::new());
         let safety = Safety::new(log.clone(), Some("t-tools".into()));
-        let runner = ActionRunner::new(backend.clone(), safety, log.clone(), None, mode);
-        let tools = Tools::new(log, None, Arc::new(RecordingLauncher::new()));
+        let runner = ActionRunner::new(backend.clone(), safety.clone(), log.clone(), None, mode);
+        let tools = Tools::new(log, safety, None, Arc::new(RecordingLauncher::new()));
         (runner, tools, backend)
     }
 
@@ -319,7 +319,7 @@ mod tests {
             None,
             Mode::Confirm,
         );
-        let tools = Tools::new(log, None, Arc::new(RecordingLauncher::new()));
+        let tools = Tools::new(log, safety.clone(), None, Arc::new(RecordingLauncher::new()));
         // No "yes" coming: the gate blocks until halt drops it, exactly like
         // a queued click in WS3.
         let handle = std::thread::spawn(move || {

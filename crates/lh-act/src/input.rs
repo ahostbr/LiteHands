@@ -266,7 +266,7 @@ impl SendInputBackend {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::kbhook::INJECT_TAG,
                 });
             }
             InputEvent::Mouse(MouseEvent::Down { button }) => {
@@ -275,7 +275,7 @@ impl SendInputBackend {
                     Button::Right => MOUSEEVENTF_RIGHTDOWN,
                     Button::Middle => MOUSEEVENTF_MIDDLEDOWN,
                 };
-                push_mouse!(MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flag, time: 0, dwExtraInfo: 0 });
+                push_mouse!(MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flag, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
             }
             InputEvent::Mouse(MouseEvent::Up { button }) => {
                 let flag = match button {
@@ -283,20 +283,20 @@ impl SendInputBackend {
                     Button::Right => MOUSEEVENTF_RIGHTUP,
                     Button::Middle => MOUSEEVENTF_MIDDLEUP,
                 };
-                push_mouse!(MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flag, time: 0, dwExtraInfo: 0 });
+                push_mouse!(MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flag, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
             }
             InputEvent::Mouse(MouseEvent::Scroll { amount }) => {
                 push_mouse!(MOUSEINPUT {
-                    dx: 0, dy: 0, mouseData: *amount as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: 0,
+                    dx: 0, dy: 0, mouseData: *amount as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG,
                 });
             }
             InputEvent::Char(c) => {
                 // Unicode chord: one down + one up KEYEVENTF_UNICODE event.
-                push_key!(KEYBDINPUT { wVk: 0, wScan: *c as u16, dwFlags: 4, time: 0, dwExtraInfo: 0 });
-                push_key!(KEYBDINPUT { wVk: 0, wScan: *c as u16, dwFlags: 4 | 2, time: 0, dwExtraInfo: 0 });
+                push_key!(KEYBDINPUT { wVk: 0, wScan: *c as u16, dwFlags: 4, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
+                push_key!(KEYBDINPUT { wVk: 0, wScan: *c as u16, dwFlags: 4 | 2, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
             }
             InputEvent::Key { vk, down } => {
-                push_key!(KEYBDINPUT { wVk: *vk, wScan: 0, dwFlags: if *down { 0 } else { 2 }, time: 0, dwExtraInfo: 0 });
+                push_key!(KEYBDINPUT { wVk: *vk, wScan: 0, dwFlags: if *down { 0 } else { 2 }, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
             }
         }
         let sent = unsafe {

@@ -26,6 +26,7 @@ pub use lh_perceive;
 pub mod actions;
 pub mod hotkey;
 pub mod input;
+pub mod kbhook;
 #[cfg(windows)]
 pub mod overlay;
 pub mod ptt_hook;

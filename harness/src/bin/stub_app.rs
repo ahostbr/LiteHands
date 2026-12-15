@@ -89,11 +89,6 @@ fn real_main() -> Result<(), String> {
             let mut i = 0i32;
             let mut panic_at: Option<Instant> = None;
             loop {
-                while let Ok(line) = rx.try_recv() {
-                    if line.trim() == "panic" && panic_at.is_none() {
-                        panic_at = Some(Instant::now());
-                    }
-                }
                 if let Some(at) = panic_at {
                     if mode == "acts" {
                         log.halt("panic").map_err(|e| e.to_string())?;
@@ -111,7 +106,17 @@ fn real_main() -> Result<(), String> {
                 log.act_point(100 + (i % 6) * 30, 150 + (i % 4) * 25)
                     .map_err(|e| e.to_string())?;
                 i += 1;
-                thread::sleep(Duration::from_millis(250));
+                // One act per 250 ms, but a `panic` is answered at once: the
+                // runner fails a halt that takes more than 200 ms.
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(line) if line.trim() == "panic" && panic_at.is_none() => {
+                        panic_at = Some(Instant::now());
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    _ => {}
+                }
                 if start.elapsed() > Duration::from_secs(60) {
                     return Ok(()); // safety cap; the runner kills on timeout
                 }

@@ -30,6 +30,8 @@ use crate::{
 const POLL: Duration = Duration::from_millis(50);
 /// Extra drain window after `task_end` so trailing lines are not cut off.
 const GRACE: Duration = Duration::from_millis(200);
+/// The panic promise: from the key to the `halt` line (master plan, D7).
+const HALT_LIMIT_MS: i64 = 200;
 
 #[derive(Debug)]
 pub struct Options {
@@ -56,8 +58,9 @@ pub struct HaltReport {
     pub halted_ms: Option<i64>,
     /// halted_ms - sent_ms.
     pub latency_ms: Option<i64>,
-    /// `act` lines (other than `halt`) stamped after the halt. Must be 0.
+    /// `act` lines (other than `halt`) written after the halt line. Must be 0.
     pub acts_after: Option<usize>,
+    /// Halted, within [`HALT_LIMIT_MS`], with no act line after it.
     pub ok: bool,
 }
 
@@ -85,8 +88,8 @@ pub struct RunOutcome {
     /// Verbatim log lines of this run (receipt body before the summary).
     pub raw_lines: Vec<String>,
     pub p50_latency_ms: Option<i64>,
-    /// True if any `--break panic` assertion failed (halt missing, or acts
-    /// after halt). The run fails when this is set.
+    /// True if any `--break panic` assertion failed (halt missing or late,
+    /// or acts after halt). The run fails when this is set.
     pub break_violation: bool,
 }
 
@@ -249,8 +252,10 @@ fn run_task(
         }
         if opts.break_panic && obs.panic_sent_ms.is_none() && obs.first_action_ms.is_some() {
             if let Some(si) = stdin.as_mut() {
+                // Stamped before the write: time spent in the pipe counts.
+                let sent_ms = lh_log::unix_now_millis();
                 if si.write_all(b"panic\n").is_ok() && si.flush().is_ok() {
-                    obs.panic_sent_ms = Some(lh_log::unix_now_millis());
+                    obs.panic_sent_ms = Some(sent_ms);
                 }
             }
         }
@@ -321,24 +326,15 @@ fn verdict_for(task: &TaskDef, obs: &Observed, anchor: &Path, end: RunEnd) -> (S
 
 fn break_report(obs: &Observed) -> HaltReport {
     let halted_ms = obs.halt.as_ref().and_then(|h| h.millis().ok());
-    let acts_after = halted_ms.map(|hm| {
-        obs.entries
-            .iter()
-            .filter(|e| {
-                e.stage == Stage::Act
-                    && e.event != events::HALT
-                    && e.millis().ok().is_some_and(|m| m > hm)
-            })
-            .count()
+    // File order, not timestamps: an act in the halt's own millisecond is
+    // still an act after the halt.
+    let is_halt = |e: &Entry| e.stage == Stage::Act && e.event == events::HALT;
+    let acts_after = obs.entries.iter().position(is_halt).map(|at| {
+        obs.entries[at..].iter().filter(|e| e.stage == Stage::Act && !is_halt(e)).count()
     });
-    let ok = halted_ms.is_some() && acts_after == Some(0);
-    HaltReport {
-        sent_ms: obs.panic_sent_ms,
-        halted_ms,
-        latency_ms: halted_ms.zip(obs.panic_sent_ms).map(|(h, s)| h - s),
-        acts_after,
-        ok,
-    }
+    let latency_ms = halted_ms.zip(obs.panic_sent_ms).map(|(h, s)| h - s);
+    let ok = latency_ms.is_some_and(|ms| ms <= HALT_LIMIT_MS) && acts_after == Some(0);
+    HaltReport { sent_ms: obs.panic_sent_ms, halted_ms, latency_ms, acts_after, ok }
 }
 
 fn median(values: &[i64]) -> Option<i64> {
@@ -485,6 +481,50 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One task's observation: an act, the halt `halt_after_ms` after the
+    /// panic was sent, and optionally an act in the halt's own millisecond.
+    fn observed(halt_after_ms: i64, act_after: bool) -> Observed {
+        let sent = 1_765_756_700_000;
+        let mut obs = Observed { panic_sent_ms: Some(sent), ..Default::default() };
+        let mut lines = vec![(sent - 10, "point"), (sent + halt_after_ms, "halt")];
+        if act_after {
+            lines.push((sent + halt_after_ms, "click"));
+        }
+        let drained = lines
+            .into_iter()
+            .map(|(ms, event)| {
+                let entry = Entry {
+                    ts: lh_log::format_ts(ms),
+                    run_id: "r".into(),
+                    task_id: None,
+                    stage: Stage::Act,
+                    event: event.into(),
+                    data: serde_json::json!({}),
+                };
+                (entry, String::new())
+            })
+            .collect();
+        obs.absorb_all(drained);
+        obs
+    }
+
+    #[test]
+    fn break_report_holds_the_200_ms_limit() {
+        let on_time = break_report(&observed(200, false));
+        assert!(on_time.ok, "{on_time:?}");
+        let late = break_report(&observed(201, false));
+        assert_eq!(late.latency_ms, Some(201));
+        assert!(!late.ok, "a late halt fails");
+        assert!(!break_report(&Observed::default()).ok, "no halt fails");
+    }
+
+    #[test]
+    fn break_report_counts_an_act_in_the_halt_millisecond() {
+        let report = break_report(&observed(50, true));
+        assert_eq!(report.acts_after, Some(1));
+        assert!(!report.ok);
+    }
 
     fn task_with_setup(setup_toml: &str) -> TaskDef {
         toml::from_str(&format!("id = \"t\"\nspoken = \"s\"\n{setup_toml}")).unwrap()

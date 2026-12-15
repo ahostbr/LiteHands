@@ -55,21 +55,23 @@ impl Default for VoiceSettings {
     }
 }
 
-/// VK_CONTROL for both Ctrl keys; the extended-key flag (LLKHF_EXTENDED on
-/// KBDLLHOOKSTRUCT.flags, bit 0x100 of the scan-code lParam) is what makes
-/// Right-Ctrl distinct from Left-Ctrl.
+/// The generic Ctrl code. Low-level hooks report the sided codes below; the
+/// generic one only arrives from software that injects it, where the
+/// extended-key flag tells right from left.
 const VK_CONTROL: u32 = 0x11;
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RCONTROL: u32 = 0xA3;
 
 impl VoiceSettings {
     /// Is this hook keystroke the configured PTT press? Pure: tests feed it
     /// (vk, extended) pairs; the real hook adapter lives in WS5.
     pub fn ptt_matches(&self, vk: u32, extended: bool) -> bool {
-        if self.mode != ListenMode::Ptt || vk != VK_CONTROL {
+        if self.mode != ListenMode::Ptt {
             return false;
         }
         match self.ptt_key {
-            PttKey::RightCtrl => extended,
-            PttKey::LeftCtrl => !extended,
+            PttKey::RightCtrl => vk == VK_RCONTROL || (vk == VK_CONTROL && extended),
+            PttKey::LeftCtrl => vk == VK_LCONTROL || (vk == VK_CONTROL && !extended),
         }
     }
 
@@ -110,11 +112,15 @@ mod tests {
         assert!(!s.ptt_matches(VK_CONTROL, true));
 
         s.mode = ListenMode::Ptt;
-        assert!(s.ptt_matches(VK_CONTROL, true), "Right-Ctrl = extended");
-        assert!(!s.ptt_matches(VK_CONTROL, false), "Left-Ctrl is not PTT");
+        assert!(s.ptt_matches(VK_RCONTROL, true), "what a low-level hook reports");
+        assert!(!s.ptt_matches(VK_LCONTROL, false), "Left-Ctrl is not PTT");
+        assert!(s.ptt_matches(VK_CONTROL, true), "generic code, extended = right");
+        assert!(!s.ptt_matches(VK_CONTROL, false));
         assert!(!s.ptt_matches(0x1B, true), "Esc is not PTT");
 
         s.ptt_key = PttKey::LeftCtrl;
+        assert!(s.ptt_matches(VK_LCONTROL, false));
+        assert!(!s.ptt_matches(VK_RCONTROL, true));
         assert!(s.ptt_matches(VK_CONTROL, false));
         assert!(!s.ptt_matches(VK_CONTROL, true));
     }

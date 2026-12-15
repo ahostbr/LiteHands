@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use lh_act::actions::{ActionRunner, Mode};
-use lh_act::input::SendInputBackend;
+use lh_act::input::{InputBackend, SendInputBackend};
 use lh_act::safety::Safety;
 use lh_act::tools::{ShellLauncher, Tools};
 use lh_agent::agent::{AgentLoop, TaskInput, TaskOutcome};
@@ -304,15 +304,21 @@ impl Runtime {
         settings_path: PathBuf,
     ) -> Result<Arc<Self>, String> {
         let input =
-            SendInputBackend::new(None).map_err(|e| format!("input backend: {e}"))?;
+            Arc::new(SendInputBackend::new(None).map_err(|e| format!("input backend: {e}"))?);
+        // First hook, so a halt lets go of the mouse and keys before
+        // anything slower runs.
+        let held_input = input.clone();
+        safety.add_hook(Arc::new(move |_| {
+            let _ = held_input.release_held();
+        }));
         let runner = ActionRunner::new(
-            Arc::new(input),
+            input,
             safety.clone(),
             log.clone(),
             None,
             parse_act(&settings.act),
         );
-        let tools = Tools::new(log.clone(), None, Arc::new(ShellLauncher));
+        let tools = Tools::new(log.clone(), safety.clone(), None, Arc::new(ShellLauncher));
         let settings = Arc::new(Mutex::new(settings));
         let (primary, model) = build_loop_backend(&settings.lock().unwrap())?;
         let escalation = build_escalation(&settings.lock().unwrap())?;
@@ -506,6 +512,29 @@ impl Runtime {
                 json!({ "error": "worker thread spawn failed" }),
             );
         }
+    }
+
+    /// RUNTIME ONLY: arm Shift+Esc. LiteHands never drives the PC without a
+    /// working panic key, so a failure halts it and is logged as the reason.
+    pub fn arm_panic_key(&self) -> Result<(), String> {
+        lh_act::hotkey::hook::install(self.safety.clone()).inspect_err(|e| {
+            let _ = self.safety.halt(&format!("panic key unavailable: {e}"));
+        })
+    }
+
+    /// Let LiteHands act again after a halt. Only for an explicit request by
+    /// the user. Refused until the halted task has really ended, so that its
+    /// remaining steps cannot pick up where they left off.
+    pub fn resume(&self, source: &str) -> Result<(), String> {
+        if self.loop_cell.read().unwrap().is_busy() {
+            return Err("the halted task is still ending; try again in a moment".to_string());
+        }
+        if self.safety.is_halted() {
+            // Covers a halt caused by the key failing to arm.
+            lh_act::hotkey::hook::install(self.safety.clone())
+                .map_err(|e| format!("the panic key does not work, staying halted: {e}"))?;
+        }
+        self.safety.resume(source)
     }
 
     fn install_ptt_hook(&self) -> Result<(), String> {

@@ -6,14 +6,17 @@
 //! so nobody forgets it was a decision, not an oversight.
 
 use std::{
+    io::Read,
     path::Path,
-    process::{Command, Stdio},
-    sync::{Arc, mpsc},
-    time::Duration,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use lh_log::{Log, Stage, events};
 use serde_json::json;
+
+use crate::safety::Safety;
 
 /// Side-effecting launches go through an injectable launcher so tests never
 /// open real windows or browsers on the user's desktop.
@@ -79,96 +82,161 @@ pub struct ToolOutput {
     pub timed_out: bool,
 }
 
+/// The process tree of one running command. Windows adds every process the
+/// command starts to the job, so ending the job ends all of them. The job is
+/// NOT killed when the handle closes: an app the command opened on purpose
+/// outlives a command that finished normally.
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+impl Job {
+    fn holding(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        let job = Job(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+        if job.0.is_null() {
+            return Err(format!("CreateJobObjectW: {}", std::io::Error::last_os_error()));
+        }
+        if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
+            return Err(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()));
+        }
+        Ok(job)
+    }
+
+    fn kill(&self) {
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Collects a pipe on its own thread. Read as it arrives, so output written
+/// before a kill, or while a grandchild still holds the pipe, is not lost.
+struct PipeReader {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl PipeReader {
+    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let sink = bytes.clone();
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Self { bytes, thread }
+    }
+
+    /// What arrived, waiting at most `grace` for the pipe to close.
+    fn finish(self, grace: Duration) -> String {
+        let deadline = Instant::now() + grace;
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+    }
+}
+
 pub struct Tools {
     log: Arc<Log>,
+    safety: Arc<Safety>,
     task_id: Option<String>,
     launcher: Arc<dyn Launcher>,
 }
 
 impl Tools {
-    pub fn new(log: Arc<Log>, task_id: Option<String>, launcher: Arc<dyn Launcher>) -> Arc<Self> {
-        Arc::new(Self { log, task_id, launcher })
+    pub fn new(
+        log: Arc<Log>,
+        safety: Arc<Safety>,
+        task_id: Option<String>,
+        launcher: Arc<dyn Launcher>,
+    ) -> Arc<Self> {
+        Arc::new(Self { log, safety, task_id, launcher })
     }
 
+    /// Log one action, or refuse it because of a halt. The effect follows
+    /// outside the gate: starting a process can take long enough to hold up
+    /// the halt line.
     fn log_act(&self, event: &str, data: serde_json::Value) -> Result<(), String> {
-        let result = match &self.task_id {
-            Some(task_id) => self.log.emit_task(task_id, Stage::Act, event, data),
-            None => self.log.emit(Stage::Act, event, data),
-        };
-        result.map_err(|e| format!("log {event}: {e}"))
+        self.safety.act(|| {
+            match &self.task_id {
+                Some(task_id) => self.log.emit_task(task_id, Stage::Act, event, data),
+                None => self.log.emit(Stage::Act, event, data),
+            }
+            .map_err(|e| format!("log {event}: {e}"))
+        })
     }
 
-    /// PowerShell, hidden window, cwd + timeout, output captured.
+    /// PowerShell, hidden window, cwd + timeout, output captured. A timeout
+    /// or a halt ends the command and every process it started.
     pub fn run_command(&self, command: &str, cwd: Option<&Path>, timeout_s: u64) -> Result<ToolOutput, String> {
         self.log_act(
             events::COMMAND,
             json!({ "command": command, "cwd": cwd.map(|c| c.display().to_string()), "timeout_s": timeout_s }),
         )?;
         let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        // Windows PowerShell writes the OEM code page to a pipe by default.
+        let command = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(CREATE_NO_WINDOW);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
         let mut child = cmd
+            // Never the app's own stdin: the harness sends `panic` on it.
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn powershell: {e}"))?;
 
-        // Take the pipes before the child moves into the waiter thread.
-        let mut stdout_pipe = child.stdout.take().ok_or("stdout pipe missing")?;
-        let mut stderr_pipe = child.stderr.take().ok_or("stderr pipe missing")?;
-        let (tx_out, rx_out) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut stdout_pipe, &mut s);
-            let _ = tx_out.send(s);
-        });
-        let (tx_err, rx_err) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut s);
-            let _ = tx_err.send(s);
-        });
-
-        // The waiter owns the child and enforces the timeout itself: a
-        // timeout kills the child's own process tree, never by name.
-        let (tx_status, rx_status) = mpsc::channel();
-        std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let limit = Duration::from_secs(timeout_s);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let _ = tx_status.send((Ok(status), false));
-                        return;
-                    }
-                    Ok(None) => {
-                        if start.elapsed() > limit {
-                            let _ = child.kill();
-                            let status = child.wait();
-                            let _ = tx_status.send((status, true));
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(e) => {
-                        let _ = tx_status.send((Err(e), false));
-                        return;
-                    }
-                }
+        let job = match Job::holding(&child) {
+            Ok(job) => job,
+            Err(e) => {
+                // A command that could not be stopped must not run.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
             }
-        });
+        };
+        let stdout = PipeReader::start(child.stdout.take().ok_or("stdout pipe missing")?);
+        let stderr = PipeReader::start(child.stderr.take().ok_or("stderr pipe missing")?);
 
-        let (status_result, timed_out) = rx_status
-            .recv()
-            .map_err(|_| "waiter thread vanished".to_string())?;
-        let status = status_result.map_err(|e| format!("wait: {e}"))?;
-        let stdout = rx_out.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
-        let stderr = rx_err.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
-        Ok(ToolOutput { stdout, stderr, code: status.code(), timed_out })
+        let deadline = Instant::now() + Duration::from_secs(timeout_s);
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
+                break status;
+            }
+            let halted = self.safety.check();
+            timed_out = Instant::now() >= deadline;
+            if halted.is_err() || timed_out {
+                job.kill();
+                let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+                halted?;
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let grace = Duration::from_millis(500);
+        Ok(ToolOutput {
+            stdout: stdout.finish(grace),
+            stderr: stderr.finish(grace),
+            code: status.code(),
+            timed_out,
+        })
     }
 
     pub fn open_app(&self, path: &str) -> Result<(), String> {
@@ -205,8 +273,47 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let log = Arc::new(Log::open_at("tools-test", &dir).unwrap());
         let launcher = Arc::new(RecordingLauncher::new());
-        let t = Tools::new(log.clone(), Some("t1".into()), launcher.clone());
+        let safety = Safety::new(log.clone(), Some("t1".into()));
+        let t = Tools::new(log.clone(), safety, Some("t1".into()), launcher.clone());
         (t, launcher, log, dir)
+    }
+
+    /// A command that starts a hidden, long-lived grandchild, writes its pid
+    /// to `pid_file`, then sleeps.
+    fn sleeper_with_grandchild(pid_file: &Path) -> String {
+        format!(
+            "$p = Start-Process ping.exe -ArgumentList '-n','120','127.0.0.1' -NoNewWindow -PassThru; \
+             Set-Content -LiteralPath '{}' -Value $p.Id; Start-Sleep 120",
+            pid_file.display()
+        )
+    }
+
+    fn wait_for_pid(pid_file: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let text = std::fs::read_to_string(pid_file).unwrap_or_default();
+            if let Ok(pid) = text.trim().trim_start_matches('\u{feff}').parse() {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the grandchild never started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn process_is_running(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            CloseHandle(handle);
+            running
+        }
     }
 
     #[test]
@@ -221,10 +328,43 @@ mod tests {
     }
 
     #[test]
+    fn run_command_keeps_non_ascii_output() {
+        let (tools, _l, _log, dir) = tools("utf8");
+        let out = tools.run_command("Write-Output ([string][char]0xE9 + 'A')", None, 60).unwrap();
+        assert!(out.stdout.contains("éA"), "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn run_command_times_out_and_kills_its_own_tree() {
         let (tools, _l, _log, dir) = tools("timeout");
-        let out = tools.run_command("Start-Sleep 30", None, 1).unwrap();
-        assert!(out.timed_out, "sleep 30 with a 1s budget must time out");
+        let pid_file = dir.join("pid.txt");
+        let out = tools.run_command(&sleeper_with_grandchild(&pid_file), None, 10).unwrap();
+        assert!(out.timed_out, "a 120 s sleep with a 10 s budget must time out");
+        assert!(!process_is_running(wait_for_pid(&pid_file)), "the grandchild died with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halt_stops_a_running_command_and_its_tree() {
+        let (tools, _l, _log, dir) = tools("halt");
+        let pid_file = dir.join("pid.txt");
+        let command = sleeper_with_grandchild(&pid_file);
+        let tools2 = tools.clone();
+        let running = std::thread::spawn(move || tools2.run_command(&command, None, 120));
+        let pid = wait_for_pid(&pid_file);
+        assert!(process_is_running(pid));
+
+        let halted = Instant::now();
+        tools.safety.halt("test").unwrap();
+        let err = running.join().unwrap().unwrap_err();
+        assert!(err.contains("halted"), "{err}");
+        assert!(halted.elapsed() < Duration::from_secs(2), "took {:?}", halted.elapsed());
+        assert!(!process_is_running(pid), "the grandchild died with it");
+
+        // And nothing new starts while halted.
+        assert!(tools.run_command("Write-Output 1", None, 5).unwrap_err().contains("halted"));
+        assert!(tools.open_app("notepad.exe").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

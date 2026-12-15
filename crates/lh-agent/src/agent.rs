@@ -4,10 +4,9 @@
 //! the task or `halt`. One task at a time (D10). Logs `task_start`/`task_end`.
 //!
 //! Threading: `run_task` is a blocking call — the app shell (Tauri) runs it
-//! on a worker. Inside one turn, events are drained on a feeder thread that
-//! `block_on`s the backend stream on the loop's tokio runtime; the main
-//! thread polls events and, on halt, calls `Backend::cancel` (WS0: cancel
-//! ends a stuck stream with `Event::Error`).
+//! on a worker. A halt does not wait for the model: the turn's stream is
+//! polled for at most [`HALT_POLL`] at a time and dropped on halt, which
+//! closes the connection and so stops the server generating.
 //!
 //! Hard-step escalation (T5.2): with `hard_step_claude` ON and an escalation
 //! backend configured, the task's turns route to the escalation backend;
@@ -19,7 +18,6 @@ use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc,
 };
 use std::time::Duration;
 
@@ -58,6 +56,9 @@ pub enum TaskOutcome {
     /// The turn failed (backend error, bad stop reason, stream truncation).
     Failed { reason: String },
 }
+
+/// Longest a halt can go unnoticed while the model is thinking.
+const HALT_POLL: Duration = Duration::from_millis(20);
 
 const DEFAULT_SYSTEM: &str = "You are LiteHands, a local computer-use agent on Windows. \
 You see the screen as images and act through tools: point, click, type, scroll, \
@@ -303,63 +304,38 @@ impl AgentLoop {
         }
     }
 
-    /// Drain one turn: a feeder thread `block_on`s the stream and forwards
-    /// events; this thread polls them and cancels on halt (WS0: cancel ends
-    /// a stuck stream with `Event::Error`, which unblocks the feeder).
+    /// Collect one turn's events; the flag is true when a halt cut it short.
     fn drain_turn(
         &self,
         backend: &Arc<dyn Backend>,
         req: ChatRequest,
         turn_id: TurnId,
     ) -> (Vec<Event>, bool) {
-        let (tx, rx) = mpsc::channel();
-        let mut stream = backend.stream_chat(req);
-        let rt = self.runtime.clone();
-        let safety = self.safety.clone();
-        let feeder = std::thread::spawn(move || {
-            rt.block_on(async {
-                loop {
-                    if safety.is_halted() {
-                        break;
-                    }
-                    match stream.next().await {
-                        Some(ev) => {
-                            let terminal = matches!(ev, Event::TurnEnd { .. } | Event::Error { .. });
-                            if tx.send(ev).is_err() {
-                                break;
-                            }
-                            if terminal {
-                                break;
-                            }
+        self.runtime.block_on(async {
+            let mut stream = backend.stream_chat(req);
+            let mut events = Vec::new();
+            loop {
+                if self.safety.is_halted() {
+                    // Dropping the stream is what stops it (WS0 polls its
+                    // cancel flag only between server events); cancel is for
+                    // the backend's own bookkeeping.
+                    backend.cancel(turn_id);
+                    return (events, true);
+                }
+                match tokio::time::timeout(HALT_POLL, stream.next()).await {
+                    Err(_) => {} // nothing yet: look at the halt flag again
+                    Ok(None) => break,
+                    Ok(Some(ev)) => {
+                        let terminal = matches!(ev, Event::TurnEnd { .. } | Event::Error { .. });
+                        events.push(ev);
+                        if terminal {
+                            break;
                         }
-                        None => break,
-                    }
-                }
-            });
-        });
-
-        let mut events = Vec::new();
-        let mut cancelled = false;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(ev) => {
-                    let terminal = matches!(ev, Event::TurnEnd { .. } | Event::Error { .. });
-                    events.push(ev);
-                    if terminal {
-                        break;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.safety.is_halted() && !cancelled {
-                        backend.cancel(turn_id);
-                        cancelled = true;
                     }
                 }
             }
-        }
-        let _ = feeder.join();
-        (events, self.safety.is_halted())
+            (events, self.safety.is_halted())
+        })
     }
 
     fn finish(

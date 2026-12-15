@@ -7,13 +7,11 @@
 //! RecordingLauncher (no real app/url launch), temp log dirs removed at end.
 
 use std::collections::VecDeque;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use lh_act::actions::{ActionRunner, Mode};
-use lh_act::input::RecordingBackend;
+use lh_act::input::{Button, InputBackend, InputEvent, MouseEvent, RecordingBackend};
 use lh_act::safety::Safety;
 use lh_act::tools::{RecordingLauncher, Tools};
 use lh_agent::agent::{AgentLoop, TaskInput, TaskOutcome};
@@ -31,18 +29,27 @@ struct ScriptedBackend {
     scripts: Mutex<VecDeque<Vec<Event>>>,
     received: Arc<Mutex<Vec<ChatRequest>>>,
     cancelled: Arc<Mutex<Vec<TurnId>>>,
-    /// Called at the start of every stream_chat (e.g. to trigger a halt).
-    on_stream: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// After the scripts run out: false = an empty stream, true = a model
+    /// that never sends another token.
+    hang_when_done: bool,
 }
 
 impl ScriptedBackend {
     fn new(name: &'static str, scripts: Vec<Vec<Event>>) -> Arc<Self> {
+        Self::build(name, scripts, false)
+    }
+
+    fn hanging(scripts: Vec<Vec<Event>>) -> Arc<Self> {
+        Self::build("hanging", scripts, true)
+    }
+
+    fn build(name: &'static str, scripts: Vec<Vec<Event>>, hang_when_done: bool) -> Arc<Self> {
         Arc::new(Self {
             name,
             scripts: Mutex::new(scripts.into()),
             received: Arc::new(Mutex::new(Vec::new())),
             cancelled: Arc::new(Mutex::new(Vec::new())),
-            on_stream: None,
+            hang_when_done,
         })
     }
 }
@@ -55,15 +62,47 @@ impl Backend for ScriptedBackend {
         Caps { vision: true, video: true, tools: true, max_context: 0 }
     }
     fn stream_chat(&self, req: ChatRequest) -> litetui_backends::backend::BackendStream {
-        if let Some(hook) = &self.on_stream {
-            hook();
-        }
         self.received.lock().unwrap().push(req);
-        let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
-        Box::pin(futures_util::stream::iter(events))
+        match self.scripts.lock().unwrap().pop_front() {
+            Some(events) => Box::pin(futures_util::stream::iter(events)),
+            None if self.hang_when_done => Box::pin(futures_util::stream::pending()),
+            None => Box::pin(futures_util::stream::empty()),
+        }
     }
     fn cancel(&self, turn: TurnId) {
         self.cancelled.lock().unwrap().push(turn);
+    }
+}
+
+/// Records input and halts right after the first completed click, the way a
+/// Shift+Esc landing while LiteHands is working would.
+struct HaltAfterClick {
+    inner: RecordingBackend,
+    safety: OnceLock<Arc<Safety>>,
+}
+
+impl InputBackend for HaltAfterClick {
+    fn name(&self) -> &'static str {
+        "halt-after-click"
+    }
+    fn send(&self, ev: &InputEvent) -> Result<(), String> {
+        self.inner.send(ev)?;
+        if *ev == InputEvent::Mouse(MouseEvent::Up { button: Button::Left }) {
+            let safety = self.safety.get().unwrap().clone();
+            // Its own thread, like the panic key: `halt` waits for the action
+            // in progress, so calling it from inside one would deadlock.
+            std::thread::spawn(move || safety.halt("test"));
+            while !self.safety.get().unwrap().is_halted() {
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+    fn release_held(&self) -> Result<(), String> {
+        self.inner.release_held()
+    }
+    fn held(&self) -> Vec<String> {
+        self.inner.held()
     }
 }
 
@@ -112,7 +151,12 @@ fn harness(
         Some("t-loop".into()),
         mode,
     );
-    let tools = Tools::new(log.clone(), Some("t-loop".into()), Arc::new(RecordingLauncher::new()));
+    let tools = Tools::new(
+        log.clone(),
+        safety.clone(),
+        Some("t-loop".into()),
+        Arc::new(RecordingLauncher::new()),
+    );
     let loop_ = AgentLoop::new(
         primary,
         None,
@@ -183,10 +227,7 @@ fn tool_call_is_executed_and_result_fed_back() {
         .find(|m| m.role == Role::Tool)
         .expect("tool result in history");
     assert_eq!(tool_msg.tool_call_id.as_deref(), Some("c1"));
-    assert!(
-        tool_msg.content[0].to_text().unwrap().contains("ok") || true,
-        "result fed back"
-    );
+    assert_eq!(tool_msg.content[0].to_text().as_deref(), Some("ok"), "result fed back");
 
     let text = h.log_text();
     assert!(text.contains("task_start"), "task_start logged");
@@ -229,65 +270,104 @@ fn confirm_mode_blocks_until_confirmed() {
 
 #[test]
 fn halt_mid_loop_stops_tool_execution() {
-    // Turn 1 clicks once (allowed); turn 2 would click again — but its
-    // stream_chat triggers the halt first, so the second click never runs.
-    let safety_slot: Arc<Mutex<Option<Arc<Safety>>>> = Arc::new(Mutex::new(None));
+    // One turn asks for two clicks and a file write. The halt lands right
+    // after the first click, so nothing else in the turn may run and the
+    // model is not asked again.
+    let dir = std::env::temp_dir().join("lh-agent-loop-halt");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let written = dir.join("must-not-exist.txt");
+    let write_args =
+        serde_json::json!({ "path": written.display().to_string(), "content": "x" }).to_string();
     let primary = ScriptedBackend::new(
         "primary",
         vec![
             vec![
                 tool_call(0, "c1", "click", r#"{"x": 1, "y": 1}"#),
-                turn_end(StopReason::ToolUse),
-            ],
-            vec![
-                tool_call(0, "c2", "click", r#"{"x": 2, "y": 2}"#),
+                tool_call(1, "c2", "click", r#"{"x": 2, "y": 2}"#),
+                tool_call(2, "c3", "write_file", &write_args),
                 turn_end(StopReason::ToolUse),
             ],
             vec![Event::TextDelta { text: "never".into() }, turn_end(StopReason::EndTurn)],
         ],
     );
-    let h = harness("halt", primary.clone(), Mode::Auto);
-    let safety = h.safety.clone();
-    *safety_slot.lock().unwrap() = Some(safety);
-    // The hook: on the SECOND stream_chat, halt (simulating Shift+Esc /
-    // spoken stop landing between turns).
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls2 = calls.clone();
-    let safety2 = {
-        let slot = safety_slot.clone();
-        Arc::new(move || {
-            let n = calls2.fetch_add(1, Ordering::SeqCst);
-            if n >= 1 {
-                if let Some(s) = slot.lock().unwrap().as_ref() {
-                    let _ = s.halt("test");
-                }
-            }
-        }) as Arc<dyn Fn() + Send + Sync>
-    };
-    // ScriptedBackend.on_stream is private to the test module; set via the
-    // public field trick: rebuild with the hook.
-    let _ = safety2;
-    drop(safety2);
+    let log = Arc::new(Log::open_at("loop-halt", &dir).unwrap());
+    let safety = Safety::new(log.clone(), None);
+    let input = Arc::new(HaltAfterClick { inner: RecordingBackend::new(), safety: OnceLock::new() });
+    let _ = input.safety.set(safety.clone());
+    let runner = ActionRunner::new(input.clone(), safety.clone(), log.clone(), None, Mode::Auto);
+    let tools =
+        Tools::new(log.clone(), safety.clone(), None, Arc::new(RecordingLauncher::new()));
+    let loop_ = AgentLoop::new(
+        primary.clone(),
+        None,
+        false,
+        runner,
+        tools,
+        safety.clone(),
+        log.clone(),
+        "mock".into(),
+    )
+    .unwrap();
 
-    // (Re)build the backend with the hook — ScriptedBackend fields are
-    // private, so construct through a wrapper closure captured at build.
-    let primary2 = ScriptedBackend::new(
-        "primary",
-        vec![
-            vec![
-                tool_call(0, "c1", "click", r#"{"x": 1, "y": 1}"#),
-                turn_end(StopReason::ToolUse),
-            ],
-            vec![
-                tool_call(0, "c2", "click", r#"{"x": 2, "y": 2}"#),
-                turn_end(StopReason::ToolUse),
-            ],
-        ],
+    let outcome = loop_
+        .run_task(TaskInput {
+            task_id: "t-halt".into(),
+            transcript: "click twice".into(),
+            images: vec![],
+            system: None,
+        })
+        .unwrap();
+
+    assert_eq!(outcome, TaskOutcome::Halted);
+    assert_eq!(
+        input.inner.names(),
+        vec!["mouse_move", "mouse_down", "mouse_up"],
+        "only the click before the halt"
     );
-    let _ = &primary;
-    let _ = &primary2;
-    // The simple, honest version: pre-halt between turns is not reachable
-    // without a hook field, so use the hook the mock already supports.
+    assert!(!written.exists(), "no tool ran after the halt");
+    assert_eq!(primary.received.lock().unwrap().len(), 1, "the model was not asked again");
+    assert!(!loop_.is_busy());
+
+    // The same from the log, which is what the harness judges by. The halt
+    // thread may still be writing its line when run_task returns.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while safety.halted_at_ms().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entries: Vec<lh_log::Entry> = std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .map(|l| lh_log::parse_line(l).unwrap())
+        .collect();
+    let halt = entries.iter().position(|e| e.event == "halt").expect("halt line");
+    assert!(
+        entries[halt + 1..].iter().all(|e| e.stage != lh_log::Stage::Act),
+        "no act line after the halt line"
+    );
+    let end = entries.iter().find(|e| e.event == "task_end").expect("task_end line");
+    assert_eq!(end.data["outcome"], "halted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn halt_does_not_wait_for_a_silent_model() {
+    // The first turn never produces an event, like a server busy with a long
+    // prompt. A halt has to end the task anyway.
+    let primary = ScriptedBackend::hanging(vec![]);
+    let h = harness("halt-silent", primary.clone(), Mode::Auto);
+    let safety = h.safety.clone();
+    let halted_at = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        safety.halt("test").unwrap();
+        Instant::now()
+    });
+    let outcome = h.loop_.run_task(h.input("think forever")).unwrap();
+    let ended = Instant::now();
+    assert_eq!(outcome, TaskOutcome::Halted);
+    let waited = ended.saturating_duration_since(halted_at.join().unwrap());
+    assert!(waited < Duration::from_millis(500), "the task outlived the halt by {waited:?}");
+    assert_eq!(primary.cancelled.lock().unwrap().len(), 1, "the backend was told");
     h.cleanup();
 }
 
@@ -351,8 +431,12 @@ fn one_task_at_a_time() {
         Some("t-busy".into()),
         Mode::Auto,
     );
-    let tools =
-        Tools::new(log.clone(), Some("t-busy".into()), Arc::new(RecordingLauncher::new()));
+    let tools = Tools::new(
+        log.clone(),
+        safety.clone(),
+        Some("t-busy".into()),
+        Arc::new(RecordingLauncher::new()),
+    );
     let shared = Arc::new(
         AgentLoop::new(primary, None, false, runner, tools, safety, log, "mock".into()).unwrap(),
     );
@@ -435,19 +519,20 @@ fn hard_step_switch_routes_to_the_escalation_backend() {
     let safety = Safety::new(log.clone(), None);
     let runner = ActionRunner::new(
         Arc::new(RecordingBackend::new()),
-        safety,
+        safety.clone(),
         log.clone(),
         None,
         Mode::Auto,
     );
-    let tools = Tools::new(log.clone(), None, Arc::new(RecordingLauncher::new()));
+    let tools =
+        Tools::new(log.clone(), safety.clone(), None, Arc::new(RecordingLauncher::new()));
     let loop_ = AgentLoop::new(
         primary.clone(),
         Some(escalation.clone()),
         true, // hard_step_claude ON
         runner,
         tools,
-        Safety::new(log.clone(), None),
+        safety,
         log,
         "mock".into(),
     )

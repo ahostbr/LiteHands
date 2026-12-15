@@ -104,55 +104,66 @@ impl ActionRunner {
         }
     }
 
+    fn inject(&self, ev: InputEvent) -> Result<(), String> {
+        self.backend.send(&ev)
+    }
+
+    /// Confirm mode waits for a yes; Auto passes straight through.
+    fn approve(&self) -> Result<(), String> {
+        if self.mode() == Mode::Confirm { self.confirm_wait() } else { Ok(()) }
+    }
+
     pub fn point(&self, x: i32, y: i32) -> Result<(), String> {
-        self.safety.check()?;
-        // Log FIRST, then inject (T3.3).
-        self.log_act(events::POINT, json!({ "x": x, "y": y }))?;
-        self.backend.send(&InputEvent::Mouse(MouseEvent::Move { x, y }))
+        // Every action logs FIRST, then injects (T3.3), both inside
+        // `Safety::act` so a halt cannot land between the two.
+        self.safety.act(|| {
+            self.log_act(events::POINT, json!({ "x": x, "y": y }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))
+        })
     }
 
     pub fn click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
-        self.safety.check()?;
-        if self.mode() == Mode::Confirm {
-            self.confirm_wait()?;
-            self.safety.check()?;
-        }
-        self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}") }))?;
-        self.backend.send(&InputEvent::Mouse(MouseEvent::Move { x, y }))?;
-        self.backend.send(&InputEvent::Mouse(MouseEvent::Down { button }))?;
-        self.backend.send(&InputEvent::Mouse(MouseEvent::Up { button }))
+        self.approve()?;
+        self.safety.act(|| {
+            self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}") }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Down { button }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Up { button }))
+        })
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
-        self.safety.check()?;
-        if self.mode() == Mode::Confirm {
-            self.confirm_wait()?;
-            self.safety.check()?;
-        }
-        self.log_act(events::TYPE, json!({ "text": text }))?;
+        self.approve()?;
+        self.safety.act(|| self.log_act(events::TYPE, json!({ "text": text })))?;
+        // One gate per character: a halt stops the rest of a long text.
         for c in text.chars() {
-            self.backend.send(&InputEvent::Char(c))?;
+            self.safety.act(|| self.inject(InputEvent::Char(c)))?;
         }
         Ok(())
     }
 
     pub fn scroll(&self, amount: i32) -> Result<(), String> {
-        self.safety.check()?;
-        self.backend.send(&InputEvent::Mouse(MouseEvent::Scroll { amount }))
+        self.approve()?;
+        self.safety.act(|| {
+            self.log_act(events::SCROLL, json!({ "amount": amount }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Scroll { amount }))
+        })
     }
 
-    /// Key chord: each piece down then up, in order.
+    /// Key chord: pressed together in order, released in reverse.
     pub fn chord(&self, vks: &[u16]) -> Result<(), String> {
-        self.safety.check()?;
-        if self.mode() == Mode::Confirm {
-            self.confirm_wait()?;
-            self.safety.check()?;
-        }
-        for vk in vks {
-            self.backend.send(&InputEvent::Key { vk: *vk, down: true })?;
-            self.backend.send(&InputEvent::Key { vk: *vk, down: false })?;
-        }
-        Ok(())
+        self.approve()?;
+        self.safety.act(|| {
+            self.log_act(events::KEY, json!({ "vks": vks }))?;
+            let pressed: Result<(), String> =
+                vks.iter().try_for_each(|vk| self.inject(InputEvent::Key { vk: *vk, down: true }));
+            if let Err(e) = pressed {
+                // Never leave Ctrl or Alt stuck down after a half chord.
+                let _ = self.backend.release_held();
+                return Err(e);
+            }
+            vks.iter().rev().try_for_each(|vk| self.inject(InputEvent::Key { vk: *vk, down: false }))
+        })
     }
 }
 
@@ -240,5 +251,76 @@ mod tests {
         assert!(runner.type_text("x").is_err());
         assert!(backend.recorded().is_empty(), "no injection after halt");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backend that halts while the third character is being typed.
+    struct HaltOnThird {
+        inner: RecordingBackend,
+        safety: std::sync::OnceLock<Arc<Safety>>,
+    }
+
+    impl InputBackend for HaltOnThird {
+        fn name(&self) -> &'static str {
+            "halt-on-third"
+        }
+        fn send(&self, ev: &InputEvent) -> Result<(), String> {
+            self.inner.send(ev)?;
+            if self.inner.recorded().len() == 3 {
+                // Another thread, as the panic key would be: it has to wait
+                // for the gate this action holds.
+                let safety = self.safety.get().unwrap().clone();
+                std::thread::spawn(move || safety.halt("mid-typing"));
+                let safety = self.safety.get().unwrap();
+                while !safety.is_halted() {
+                    std::thread::yield_now();
+                }
+            }
+            Ok(())
+        }
+        fn release_held(&self) -> Result<(), String> {
+            self.inner.release_held()
+        }
+        fn held(&self) -> Vec<String> {
+            self.inner.held()
+        }
+    }
+
+    #[test]
+    fn halt_stops_the_rest_of_a_long_text() {
+        let dir = std::env::temp_dir().join("lh-act-actions-midtype");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("midtype", &dir).unwrap());
+        let safety = Safety::new(log.clone(), None);
+        let backend = Arc::new(HaltOnThird {
+            inner: RecordingBackend::new(),
+            safety: std::sync::OnceLock::new(),
+        });
+        let _ = backend.safety.set(safety.clone());
+        let runner = ActionRunner::new(backend.clone(), safety, log, None, Mode::Auto);
+        let err = runner.type_text("a long sentence").unwrap_err();
+        assert!(err.contains("halted"), "{err}");
+        assert_eq!(backend.inner.recorded().len(), 3, "nothing typed after the halt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chord_holds_its_keys_together_and_scroll_and_key_are_logged() {
+        let (runner, backend, log) = runner("chord", Mode::Auto);
+        runner.chord(&[0x11, 0x53]).unwrap(); // Ctrl+S
+        runner.scroll(-3).unwrap();
+        assert_eq!(
+            backend.recorded(),
+            vec![
+                InputEvent::Key { vk: 0x11, down: true },
+                InputEvent::Key { vk: 0x53, down: true },
+                InputEvent::Key { vk: 0x53, down: false },
+                InputEvent::Key { vk: 0x11, down: false },
+                InputEvent::Mouse(MouseEvent::Scroll { amount: -3 }),
+            ]
+        );
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("\"key\"") && text.contains("\"scroll\""), "{text}");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-chord"));
     }
 }

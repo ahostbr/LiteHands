@@ -86,6 +86,12 @@ fn main() {
     let rt = Runtime::new(log.clone(), safety.clone(), settings, settings_path)
         .expect("runtime builds");
 
+    // Before anything can submit a task, in every mode including headless:
+    // a harness run drives the real desktop too.
+    if let Err(e) = rt.arm_panic_key() {
+        eprintln!("LiteHands is halted: Shift+Esc could not be armed: {e}");
+    }
+
     // -- control API (T5.4) -------------------------------------------------
     let rt_task = rt.clone();
     let task_handler: TaskHandler = Arc::new(move |id, transcript| {

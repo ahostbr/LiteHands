@@ -56,8 +56,12 @@ pub mod events {
     pub const CLICK: &str = "click";
     pub const TYPE: &str = "type";
     pub const COMMAND: &str = "command";
+    pub const SCROLL: &str = "scroll";
+    pub const KEY: &str = "key";
     pub const CONFIRM_WAIT: &str = "confirm_wait";
     pub const HALT: &str = "halt";
+    /// Stage `task`: the user explicitly ended a halt.
+    pub const RESUMED: &str = "resumed";
     pub const TASK_START: &str = "task_start";
     pub const TASK_END: &str = "task_end";
     pub const CALL: &str = "call";

@@ -5,24 +5,23 @@
 //! integration test — can prove the D7 rule end to end: halt within 200 ms,
 //! and ZERO `act` lines after the halt.
 //!
-//! The action loop and the halt path serialize on one mutex: an act line can
-//! never land between the halt flag going up and the halt log line, which is
-//! what makes "zero acts after halt" deterministic instead of hopeful.
+//! It acts through the same `ActionRunner` and `Safety` as the real app, so
+//! this proves the shipped halt path, not a copy of it.
 
 use std::{
     env, fs,
     io::{BufRead, Write},
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::Duration,
 };
 
 use lh_act::{
-    input::{InputBackend, MouseEvent, RecordingBackend},
+    actions::{ActionRunner, Mode},
+    input::{InputBackend, RecordingBackend},
     safety::Safety,
 };
-use lh_log::{Log, Stage, events};
-use serde_json::json;
+use lh_log::Log;
 
 fn main() {
     if let Err(e) = real_main() {
@@ -47,50 +46,27 @@ fn real_main() -> Result<(), String> {
 
     let run_id = env::var("LITEHANDS_RUN_ID").unwrap_or_else(|_| "panic-probe".to_string());
     let log = Arc::new(Log::open(&run_id).map_err(|e| e.to_string())?);
-    let safety = Safety::new(log.clone(), Some(id));
+    let safety = Safety::new(log.clone(), Some(id.clone()));
     let backend = Arc::new(RecordingBackend::new());
-
-    // Halt releases held input (T3.6) — the probe holds nothing, but the
-    // hook wiring is the shape WS5's loop will copy.
+    let runner = ActionRunner::new(backend.clone(), safety.clone(), log, Some(id), Mode::Auto);
     let release_backend = backend.clone();
     safety.add_hook(Arc::new(move |_reason| {
         let _ = release_backend.release_held();
     }));
 
-    // Serializes the action loop against the halt path.
-    let state = Arc::new(Mutex::new(()));
-
-    let halt_safety = safety.clone();
-    let halt_state = state.clone();
     thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             if line.map(|l| l.trim() == "panic").unwrap_or(false) {
-                let _guard = halt_state.lock().unwrap();
-                let _ = halt_safety.halt("panic");
+                let _ = safety.halt("panic");
                 return;
             }
         }
     });
 
     let mut i = 0i32;
-    loop {
-        {
-            let _guard = state.lock().unwrap();
-            if safety.is_halted() {
-                break;
-            }
-            let _ = log.emit(
-                Stage::Act,
-                events::POINT,
-                json!({ "x": 100 + (i % 10) * 30, "y": 150 }),
-            );
-            let _ = backend.send(&lh_act::input::InputEvent::Mouse(MouseEvent::Move {
-                x: 100 + (i % 10) * 30,
-                y: 150,
-            }));
-        }
+    while runner.point(100 + (i % 10) * 30, 150).is_ok() {
         i += 1;
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(5));
     }
     let _ = std::io::stdout().flush();
     Ok(())
