@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>LiteHands</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="mode-strip">
+    <div class="strip-group">
+      <span class="strip-label">Listen</span>
+      <button id="listen-always" class="toggle" type="button">Always</button>
+      <button id="listen-ptt" class="toggle" type="button">PTT</button>
+    </div>
+    <div class="strip-group">
+      <span class="strip-label">Act</span>
+      <button id="act-auto" class="toggle" type="button">Auto</button>
+      <button id="act-confirm" class="toggle" type="button">Confirm</button>
+    </div>
+    <div class="strip-group">
+      <span class="strip-label">Backend</span>
+      <select id="backend-select">
+        <option value="basalt">basalt</option>
+        <option value="openai_compatible">openai_compatible</option>
+        <option value="anthropic">anthropic</option>
+        <option value="claude_cli">claude_cli</option>
+        <option value="cloud_openai">cloud_openai</option>
+      </select>
+      <label class="hard-step"><input type="checkbox" id="hard-step"> hard step &#8594; Claude</label>
+    </div>
+    <div class="strip-group right">
+      <span id="status-dot" class="dot off" title="control API connection"></span>
+      <button id="halt-btn" class="danger" type="button">Halt</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="transcript" aria-label="chat transcript"></section>
+    <aside id="side">
+      <h2>What it sees</h2>
+      <div id="thumbs"></div>
+      <h2>Action log</h2>
+      <div id="action-log"></div>
+    </aside>
+  </main>
+
+  <footer>
+    <textarea id="input" rows="2" placeholder="Tell LiteHands what to do&#8230; (Enter sends, Shift+Enter newline)"></textarea>
+    <button id="send-btn" type="button">Send</button>
+  </footer>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

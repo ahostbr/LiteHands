@@ -1,0 +1,143 @@
+// Control API client (T5.4). Plain fetch + a fetch-based SSE reader:
+// EventSource cannot carry the Authorization header, and the same bundle
+// must work from the Tauri window AND a LiteSuite panel (cross-origin).
+//
+// Where the token comes from, in order: URL query (?token=), URL fragment
+// (#t= — the Tauri window gets it this way; fragments never reach a
+// server), localStorage (the LiteSuite panel can persist what its launcher
+// handed it), empty (loopback default install).
+
+export interface Modes {
+  listen: string;
+  act: string;
+  backend: string;
+  hard_step_claude: boolean;
+}
+
+export interface State {
+  ok: boolean;
+  halted: boolean;
+  port: number;
+  log_path: string;
+  modes?: Modes;
+  monitors?: number[];
+}
+
+export interface LogEntry {
+  ts: string;
+  run_id?: string;
+  task_id?: string;
+  stage: string;
+  event: string;
+  data: Record<string, unknown>;
+}
+
+function params(): URLSearchParams {
+  return new URLSearchParams(location.search);
+}
+
+function fromFragment(): string {
+  const h = location.hash.replace(/^#/, "");
+  const m = /(?:^|&)t=([^&]*)/.exec(h);
+  return m ? decodeURIComponent(m[1]) : "";
+}
+
+const q = params();
+export const API: string =
+  q.get("api") || localStorage.getItem("litehands-api") || "http://127.0.0.1:7480";
+export const TOKEN: string =
+  q.get("token") || fromFragment() || localStorage.getItem("litehands-token") || "";
+if (q.get("api")) localStorage.setItem("litehands-api", API);
+if (q.get("token")) localStorage.setItem("litehands-token", q.get("token") ?? "");
+
+function headers(): Record<string, string> {
+  const h: Record<string, string> = {};
+  if (TOKEN) h["Authorization"] = `Bearer ${TOKEN}`;
+  return h;
+}
+
+async function json<T>(res: Response): Promise<T> {
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+export async function getState(): Promise<State> {
+  const r = await fetch(`${API}/state`, { headers: headers() });
+  return json<State>(r);
+}
+
+export async function postTask(transcript: string): Promise<{ ok: boolean; task_id?: string; error?: string }> {
+  const r = await fetch(`${API}/task`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify({ transcript }),
+  });
+  return json(r);
+}
+
+export async function postHalt(): Promise<{ ok: boolean; halted: boolean }> {
+  const r = await fetch(`${API}/halt`, { method: "POST", headers: headers() });
+  return json(r);
+}
+
+export async function postMode(body: Record<string, unknown>): Promise<{ ok: boolean; modes?: Modes; error?: string }> {
+  const r = await fetch(`${API}/mode`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return json(r);
+}
+
+export async function fetchFrame(monitor: number): Promise<Blob> {
+  const r = await fetch(`${API}/frame/${monitor}?t=${Date.now()}`, { headers: headers() });
+  if (!r.ok) throw new Error(`frame ${monitor}: HTTP ${r.status}`);
+  return r.blob();
+}
+
+/**
+ * Live SSE tail of lh-log lines. Fetch-based (see above); calls `onEntry`
+ * per parsed `data:` line. Returns a close handle; the reader retries once
+ * after a drop only if the caller restarts it (main.ts polls /state and
+ * reopens on recovery).
+ */
+export function openEvents(
+  onEntry: (entry: LogEntry) => void,
+  onDown: () => void,
+): { close: () => void } {
+  const ctrl = new AbortController();
+  void (async () => {
+    try {
+      const res = await fetch(`${API}/events`, { headers: headers(), signal: ctrl.signal });
+      if (!res.ok || !res.body) {
+        onDown();
+        return;
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line.startsWith("data: ")) {
+            try {
+              onEntry(JSON.parse(line.slice(6)) as LogEntry);
+            } catch {
+              // A partial or non-JSON line: skip it, keep streaming.
+            }
+          }
+        }
+      }
+      onDown();
+    } catch {
+      // Aborted or unreachable.
+      onDown();
+    }
+  })();
+  return { close: () => ctrl.abort() };
+}

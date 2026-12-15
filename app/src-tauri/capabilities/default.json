@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "LiteHands main window: the UI talks to the local control API over HTTP; no Tauri bridge permissions beyond the defaults are needed.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

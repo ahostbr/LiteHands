@@ -1,0 +1,782 @@
+//! App runtime (T5.3/T5.5): modes, frames, task submission, voice wiring.
+//!
+//! Deliberately free of Tauri types: the command layer (submit, mode
+//! changes, frames) is testable headless — Sentinel rule 2026-12-15: never
+//! open a window during tests; test the command layer headless.
+//!
+//! Runtime-only paths (real mic, real input, screen capture) are constructed
+//! here and never touched by tests: [`Runtime::new`] only builds state and
+//! offline constructors; the mic, the capture loop and the PTT hook are
+//! started by explicit calls from the app shell.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use lh_act::actions::{ActionRunner, Mode};
+use lh_act::input::SendInputBackend;
+use lh_act::safety::Safety;
+use lh_act::tools::{ShellLauncher, Tools};
+use lh_agent::agent::{AgentLoop, TaskInput, TaskOutcome};
+use lh_agent::backend::{BackendKind, BackendSettings, build_backend, build_backend_raw};
+use lh_agent::control::{FrameProvider, ModeSnapshot};
+use lh_log::{Log, Stage};
+use lh_perceive::monitors::Layout;
+use lh_voice::capture::AudioCapture;
+use lh_voice::capture::mic::CpalCapture;
+use lh_voice::modes::{ListenMode, PttKey, VoiceSettings};
+use lh_voice::session::{Session, TurnSink, TurnSource};
+use lh_voice::stt::{SttTransport, WhisperCpp};
+use lh_voice::tts::{SapiBackend, TtsBackend, VoiceApiBackend};
+
+/// Frame cadence for the "what it sees" thumbnails.
+pub const FRAME_INTERVAL_MS: u64 = 800;
+/// One 30 ms mic frame (16 kHz mono).
+const MIC_FRAME_SAMPLES: usize = 480;
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// Persisted app settings (`%LOCALAPPDATA%\LiteHands\settings.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppSettings {
+    /// basalt | openai_compatible | anthropic | claude_cli | cloud_openai
+    pub backend: String,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    /// T5.2 hard-step switch (off by default).
+    pub hard_step_claude: bool,
+    /// always | ptt
+    pub listen: String,
+    /// auto | confirm
+    pub act: String,
+    pub control_port: u16,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            backend: "basalt".into(),
+            base_url: None,
+            model: None,
+            hard_step_claude: false,
+            listen: "always".into(),
+            act: "auto".into(),
+            control_port: lh_agent::control::DEFAULT_PORT,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("LiteHands-test"));
+        base.join("LiteHands").join("settings.json")
+    }
+
+    /// Load, or the defaults when the file is missing/corrupt (a corrupt
+    /// file must not brick the app; the caller logs the difference).
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<AppSettings>(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("settings dir: {e}"))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| format!("settings: {e}"))?;
+        std::fs::write(path, text).map_err(|e| format!("settings write: {e}"))
+    }
+}
+
+pub fn parse_listen(s: &str) -> ListenMode {
+    match s {
+        "ptt" => ListenMode::Ptt,
+        _ => ListenMode::Always,
+    }
+}
+
+pub fn parse_act(s: &str) -> Mode {
+    match s {
+        "confirm" => Mode::Confirm,
+        _ => Mode::Auto,
+    }
+}
+
+pub fn parse_backend_kind(s: &str) -> Result<BackendKind, String> {
+    serde_json::from_value(Value::String(s.to_string())).map_err(|_| {
+        format!(
+            "unknown backend kind: {s} (basalt|openai_compatible|anthropic|claude_cli|cloud_openai)"
+        )
+    })
+}
+
+fn settings_to_backend(s: &AppSettings) -> BackendSettings {
+    BackendSettings {
+        kind: parse_backend_kind(&s.backend).unwrap_or(BackendKind::Basalt),
+        base_url: s.base_url.clone(),
+        model: s.model.clone(),
+        api_key: None,
+        vision: true,
+        video: true,
+        hard_step_claude: s.hard_step_claude,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames ("what it sees")
+// ---------------------------------------------------------------------------
+
+/// Latest PNG per monitor, refreshed by the capture loop. The same bytes
+/// feed the thumbnails (`GET /frame/<id>`) and task input (perception
+/// parts), so what the user sees is what the model gets.
+pub struct FrameStore {
+    frames: Mutex<HashMap<u32, Vec<u8>>>,
+    ids: Mutex<Vec<u32>>,
+}
+
+impl FrameStore {
+    pub fn new() -> Self {
+        Self {
+            frames: Mutex::new(HashMap::new()),
+            ids: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Capture + PNG-encode every monitor in `layout`. A monitor that fails
+    /// this tick keeps its previous frame (monitor_lost is logged by the
+    /// capture loop's caller, not here).
+    pub fn refresh_from_layout(&self, layout: &Layout) {
+        for m in layout.monitors() {
+            match lh_perceive::capture::capture_monitor(m) {
+                Ok(rgba) => match encode_png(&rgba, m.width, m.height) {
+                    Ok(png) => {
+                        self.frames.lock().unwrap().insert(m.id, png);
+                    }
+                    Err(_) => {}
+                },
+                Err(_) => {}
+            }
+        }
+        *self.ids.lock().unwrap() = layout.ids();
+    }
+
+    /// All frames in monitor order — the task's perception parts.
+    pub fn all_png(&self) -> Vec<Vec<u8>> {
+        let frames = self.frames.lock().unwrap();
+        let ids = self.ids.lock().unwrap();
+        ids.iter().filter_map(|id| frames.get(id).cloned()).collect()
+    }
+}
+
+impl FrameProvider for FrameStore {
+    fn monitor_ids(&self) -> Vec<u32> {
+        self.ids.lock().unwrap().clone()
+    }
+    fn latest_png(&self, monitor: u32) -> Option<Vec<u8>> {
+        self.frames.lock().unwrap().get(&monitor).cloned()
+    }
+}
+
+pub fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())
+        .ok_or_else(|| "rgba buffer does not match monitor dims".to_string())?;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("png encode: {e}"))?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Voice commands
+// ---------------------------------------------------------------------------
+
+/// Commands to the single-threaded voice session thread (WS4's Session is
+/// not Sync; the thread owns it and serializes mic frames against commands).
+pub enum VoiceCommand {
+    Speak(String),
+    Typed(String),
+    SetMode(ListenMode),
+    Quit,
+}
+
+/// The voice session's turn path lands here: a spoken (or typed) turn is
+/// just another task submission.
+pub struct VoiceSink {
+    pub rt: Arc<Runtime>,
+}
+
+impl TurnSink for VoiceSink {
+    fn submit_turn(&self, text: String, source: TurnSource) {
+        let src = match source {
+            TurnSource::Voice => "voice",
+            TurnSource::Typed => "typed",
+        };
+        let task_id = uuid::Uuid::now_v7().to_string();
+        self.rt.submit_spawn(task_id, text, src);
+    }
+}
+
+fn voice_loop(
+    mut session: Session,
+    mut capture: CpalCapture,
+    cmd_rx: Receiver<VoiceCommand>,
+    log: Arc<Log>,
+) {
+    let mut buf = vec![0i16; MIC_FRAME_SAMPLES];
+    loop {
+        // Commands first, with a short timeout so a blocking mic read can
+        // never starve them for long.
+        match cmd_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(VoiceCommand::Speak(t)) => session.speak_reply(&t),
+            Ok(VoiceCommand::Typed(t)) => session.typed_input(&t),
+            Ok(VoiceCommand::SetMode(m)) => session.set_mode(m),
+            Ok(VoiceCommand::Quit) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // One blocking mic read, then feed.
+        match capture.read(&mut buf) {
+            Ok(0) => break, // source exhausted
+            Ok(n) => session.feed(&buf[..n]),
+            Err(e) => {
+                let _ = log.emit(Stage::Voice, "mic_error", json!({ "error": e }));
+                break;
+            }
+        }
+        // Commands that arrived during the read.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                VoiceCommand::Speak(t) => session.speak_reply(&t),
+                VoiceCommand::Typed(t) => session.typed_input(&t),
+                VoiceCommand::SetMode(m) => session.set_mode(m),
+                VoiceCommand::Quit => {
+                    session.flush_stream();
+                    return;
+                }
+            }
+        }
+    }
+    // Device loss or quit: close an open utterance so the last words count.
+    session.flush_stream();
+}
+
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+pub struct Runtime {
+    pub log: Arc<Log>,
+    pub safety: Arc<Safety>,
+    pub settings: Arc<Mutex<AppSettings>>,
+    pub settings_path: PathBuf,
+    pub frames: Arc<FrameStore>,
+    pub runner: Arc<ActionRunner>,
+    pub tools: Arc<Tools>,
+    /// Swapped wholesale when the backend or the hard-step switch changes;
+    /// a task in flight keeps the loop it started with.
+    pub loop_cell: RwLock<Arc<AgentLoop>>,
+    pub ptt_held: Arc<AtomicBool>,
+    ptt_installed: AtomicBool,
+    voice_tx: Mutex<Option<Sender<VoiceCommand>>>,
+}
+
+impl Runtime {
+    /// Build the runtime state. Offline constructors only — no mic, no
+    /// capture, no hook, no network. Safe to call from tests.
+    pub fn new(
+        log: Arc<Log>,
+        safety: Arc<Safety>,
+        settings: AppSettings,
+        settings_path: PathBuf,
+    ) -> Result<Arc<Self>, String> {
+        let input =
+            SendInputBackend::new(None).map_err(|e| format!("input backend: {e}"))?;
+        let runner = ActionRunner::new(
+            Arc::new(input),
+            safety.clone(),
+            log.clone(),
+            None,
+            parse_act(&settings.act),
+        );
+        let tools = Tools::new(log.clone(), None, Arc::new(ShellLauncher));
+        let settings = Arc::new(Mutex::new(settings));
+        let (primary, model) = build_loop_backend(&settings.lock().unwrap())?;
+        let escalation = build_escalation(&settings.lock().unwrap())?;
+        let hard = settings.lock().unwrap().hard_step_claude;
+        let loop_ = AgentLoop::new(
+            primary,
+            escalation,
+            hard,
+            runner.clone(),
+            tools.clone(),
+            safety.clone(),
+            log.clone(),
+            model,
+        )?;
+        Ok(Arc::new(Self {
+            log,
+            safety,
+            settings,
+            settings_path,
+            frames: Arc::new(FrameStore::new()),
+            runner,
+            tools,
+            loop_cell: RwLock::new(Arc::new(loop_)),
+            ptt_held: Arc::new(AtomicBool::new(false)),
+            ptt_installed: AtomicBool::new(false),
+            voice_tx: Mutex::new(None),
+        }))
+    }
+
+    pub fn snapshot(&self) -> ModeSnapshot {
+        let s = self.settings.lock().unwrap();
+        ModeSnapshot {
+            listen: s.listen.clone(),
+            act: s.act.clone(),
+            backend: s.backend.clone(),
+            hard_step_claude: s.hard_step_claude,
+        }
+    }
+
+    /// The command layer behind `POST /mode` and the tray toggles.
+    /// Validate-then-apply: nothing is committed unless every piece
+    /// succeeds (a failed backend rebuild leaves the old loop in place).
+    pub fn apply_mode(&self, body: Value) -> Result<ModeSnapshot, String> {
+        // 1. Parse into a candidate without touching live state.
+        let candidate = {
+            let s = self.settings.lock().unwrap().clone();
+            let mut c = s.clone();
+            if let Some(v) = body.get("listen").and_then(Value::as_str) {
+                if v != "always" && v != "ptt" {
+                    return Err(format!("listen must be always|ptt, got {v}"));
+                }
+                c.listen = v.to_string();
+            }
+            if let Some(v) = body.get("act").and_then(Value::as_str) {
+                if v != "auto" && v != "confirm" {
+                    return Err(format!("act must be auto|confirm, got {v}"));
+                }
+                c.act = v.to_string();
+            }
+            if let Some(v) = body.get("backend").and_then(Value::as_str) {
+                parse_backend_kind(v)?; // validate before committing
+                c.backend = v.to_string();
+            }
+            if let Some(v) = body.get("base_url") {
+                c.base_url = v.as_str().map(str::to_string);
+            }
+            if let Some(v) = body.get("model") {
+                c.model = v.as_str().map(str::to_string);
+            }
+            if let Some(v) = body.get("hard_step_claude").and_then(Value::as_bool) {
+                c.hard_step_claude = v;
+            }
+            c
+        };
+
+        let old = { self.settings.lock().unwrap().clone() };
+        let loop_rebuild = old.backend != candidate.backend
+            || old.base_url != candidate.base_url
+            || old.model != candidate.model
+            || old.hard_step_claude != candidate.hard_step_claude;
+
+        // 2. Backend-affecting change: build the new loop FIRST so a
+        //    failure leaves every old state intact.
+        if loop_rebuild {
+            let (primary, model) = build_loop_backend(&candidate)?;
+            let escalation = build_escalation(&candidate)?;
+            let new_loop = AgentLoop::new(
+                primary,
+                escalation,
+                candidate.hard_step_claude,
+                self.runner.clone(),
+                self.tools.clone(),
+                self.safety.clone(),
+                self.log.clone(),
+                model,
+            )?;
+            *self.loop_cell.write().unwrap() = Arc::new(new_loop);
+        }
+
+        // 3. Commit settings + side effects.
+        {
+            let mut s = self.settings.lock().unwrap();
+            *s = candidate.clone();
+        }
+        if old.act != candidate.act {
+            self.runner.set_mode(parse_act(&candidate.act));
+        }
+        if old.listen != candidate.listen {
+            // A mode switch resets the PTT flag (WS4's set_mode does the
+            // same to the detector): a held key must not leak across.
+            self.ptt_held.store(false, Ordering::SeqCst);
+            if candidate.listen == "ptt" {
+                self.install_ptt_hook()?;
+            } else if self.ptt_installed.load(Ordering::SeqCst) {
+                lh_act::ptt_hook::hook::uninstall();
+                self.ptt_installed.store(false, Ordering::SeqCst);
+            }
+            if let Some(tx) = self.voice_tx.lock().unwrap().clone() {
+                let _ = tx.send(VoiceCommand::SetMode(parse_listen(&candidate.listen)));
+            }
+        }
+        if let Err(e) = candidate.save(&self.settings_path) {
+            // The mode is applied in memory; a settings write failure is
+            // reported, not hidden.
+            let _ = self
+                .log
+                .emit(Stage::Task, "settings_save_failed", json!({ "error": e }));
+        }
+        // Live sync: the UI and the tray both render mode_changed, so a
+        // toggle from either side shows up on the other.
+        let _ = self
+            .log
+            .emit(Stage::Task, "mode_changed", serde_json::to_value(self.snapshot()).unwrap_or_default());
+        Ok(self.snapshot())
+    }
+
+    /// The testable core of task submission: log the user turn, gather the
+    /// perception parts, return the input. No thread, no model call.
+    pub fn submit(&self, task_id: &str, transcript: &str, source: &str) -> TaskInput {
+        let _ = self.log.emit_task(
+            task_id,
+            Stage::Task,
+            "user_turn",
+            json!({ "source": source, "transcript": transcript }),
+        );
+        TaskInput {
+            task_id: task_id.to_string(),
+            transcript: transcript.to_string(),
+            images: self.frames.all_png(),
+            system: None,
+        }
+    }
+
+    /// Submit and run on a worker thread (D10: the loop itself enforces one
+    /// task at a time; a second submission is refused by the loop and
+    /// reported, not lost). Non-blocking: this is the control API's
+    /// `/task` handler and the voice sink's path.
+    pub fn submit_spawn(&self, task_id: String, transcript: String, source: &str) {
+        let input = self.submit(&task_id, &transcript, source);
+        let l = self.loop_cell.read().unwrap().clone();
+        let voice_tx = self.voice_tx.lock().unwrap().clone();
+        let log = self.log.clone();
+        let tid = task_id.clone();
+        let tid_err = task_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("lh-task-{tid}"))
+            .spawn(move || match l.run_task(input) {
+                Ok(TaskOutcome::Completed { text }) => {
+                    if !text.is_empty() {
+                        if let Some(tx) = voice_tx {
+                            let _ = tx.send(VoiceCommand::Speak(text));
+                        }
+                    }
+                }
+                // Halted/Failed: the loop already logged task_end.
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = log.emit_task(
+                        &tid,
+                        Stage::Task,
+                        "task_rejected",
+                        json!({ "error": e }),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            let _ = self.log.emit_task(
+                &tid_err,
+                Stage::Task,
+                "task_rejected",
+                json!({ "error": "worker thread spawn failed" }),
+            );
+        }
+    }
+
+    fn install_ptt_hook(&self) -> Result<(), String> {
+        if self.ptt_installed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let held = self.ptt_held.clone();
+        let settings = self.settings.clone();
+        // The matcher reads live settings: Right-Ctrl by default, and only
+        // while the mode is Ptt (VoiceSettings::ptt_matches enforces both).
+        let matcher = Arc::new(move |vk: u32, ext: bool| -> bool {
+            let s = settings.lock().unwrap();
+            let vs = VoiceSettings {
+                mode: parse_listen(&s.listen),
+                ptt_key: PttKey::RightCtrl,
+                ..Default::default()
+            };
+            vs.ptt_matches(vk, ext)
+        }) as Arc<dyn Fn(u32, bool) -> bool + Send + Sync>;
+        lh_act::ptt_hook::hook::install(held, matcher)?;
+        self.ptt_installed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// RUNTIME ONLY: opens the real microphone. Never called from tests
+    /// (Sentinel WS4 rule); the app shell calls it after deciding the mode.
+    pub fn start_voice(&self, rt: Arc<Self>) -> Result<(), String> {
+        let capture = CpalCapture::open()?;
+        let (cmd_tx, cmd_rx) = channel::<VoiceCommand>();
+        *self.voice_tx.lock().unwrap() = Some(cmd_tx);
+        let voice_settings = {
+            let s = self.settings.lock().unwrap();
+            VoiceSettings {
+                mode: parse_listen(&s.listen),
+                ptt_key: PttKey::RightCtrl,
+                ..Default::default()
+            }
+        };
+        let tts: Arc<dyn TtsBackend> = match VoiceApiBackend::new() {
+            Ok(b) => Arc::new(b),
+            Err(_) => Arc::new(SapiBackend::new()?),
+        };
+        let held = self.ptt_held.clone();
+        let log = self.log.clone();
+        let safety = self.safety.clone();
+        let sink = Arc::new(VoiceSink { rt }) as Arc<dyn TurnSink>;
+        let stt = Arc::new(WhisperCpp::new()) as Arc<dyn SttTransport>;
+        // Session (and its WebRTC VAD handle) is deliberately NOT Send (WS4
+        // design), so it is constructed ON the thread that uses it.
+        std::thread::Builder::new()
+            .name("lh-voice".into())
+            .spawn(move || {
+                let session = Session::new(log.clone(), safety, voice_settings, stt, tts, sink, {
+                    let held = held.clone();
+                    Arc::new(move || held.load(Ordering::SeqCst))
+                        as Arc<dyn Fn() -> bool + Send + Sync>
+                });
+                voice_loop(session, capture, cmd_rx, log)
+            })
+            .map_err(|e| format!("voice thread: {e}"))?;
+        Ok(())
+    }
+
+    /// Send a typed turn to the voice session's turn path (the UI's typed
+    /// chat and the API's /task share the loop; typed_input additionally
+    /// applies the spoken-"stop" rule). No-op when voice is not running.
+    pub fn typed_to_voice(&self, text: &str) -> bool {
+        if let Some(tx) = self.voice_tx.lock().unwrap().clone() {
+            let _ = tx.send(VoiceCommand::Typed(text.to_string()));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// RUNTIME ONLY: screen capture loop for the thumbnails. Never called
+    /// from tests.
+    pub fn start_capture_loop(&self) {
+        let frames = self.frames.clone();
+        let log = self.log.clone();
+        let _ = std::thread::Builder::new()
+            .name("lh-capture".into())
+            .spawn(move || {
+                // First tick immediately: the UI should not wait 800 ms.
+                loop {
+                    match lh_perceive::capture::enumerate() {
+                        Ok(layout) => frames.refresh_from_layout(&layout),
+                        Err(e) => {
+                            let _ = log.emit(
+                                Stage::Perceive,
+                                "capture_error",
+                                json!({ "error": e }),
+                            );
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(FRAME_INTERVAL_MS));
+                }
+            });
+    }
+
+    /// Stop the voice thread (quit command). Idempotent-ish: a dead thread
+    /// just drops the command.
+    pub fn stop_voice(&self) {
+        if let Some(tx) = self.voice_tx.lock().unwrap().clone() {
+            let _ = tx.send(VoiceCommand::Quit);
+        }
+    }
+}
+
+fn build_loop_backend(s: &AppSettings) -> Result<(Arc<dyn litetui_backends::backend::Backend>, String), String> {
+    let bs = settings_to_backend(s);
+    let backend = build_backend(&bs)?;
+    let model = s.model.clone().unwrap_or_else(|| s.backend.clone());
+    Ok((backend, model))
+}
+
+fn build_escalation(s: &AppSettings) -> Result<Option<Arc<dyn litetui_backends::backend::Backend>>, String> {
+    if !s.hard_step_claude {
+        return Ok(None);
+    }
+    // ClaudeCli is text-only by construction (honest placeholders for
+    // images); it is valid as the escalation backend, never the primary —
+    // build_backend_raw skips the caps gate on purpose.
+    let mut cs = BackendSettings::default();
+    cs.kind = BackendKind::ClaudeCli;
+    cs.model = s.model.clone();
+    Ok(Some(build_backend_raw(&cs)?))
+}
+
+// ---------------------------------------------------------------------------
+// Headless tests (Sentinel rule: no windows, no mic, no real input, no
+// model calls — the loop is only ever BUILT here, never run).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_rt(tag: &str) -> (Arc<Runtime>, Arc<Log>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lh-app-rt-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("rt-test", &dir).unwrap());
+        let safety = Safety::new(log.clone(), Some("t-rt".into()));
+        let rt = Runtime::new(
+            log.clone(),
+            safety,
+            AppSettings::default(),
+            dir.join("settings.json"),
+        )
+        .expect("runtime builds offline");
+        (rt, log, dir)
+    }
+
+    #[test]
+    fn settings_round_trip_and_defaults() {
+        let d = AppSettings::default();
+        assert_eq!(d.backend, "basalt");
+        assert_eq!(d.listen, "always");
+        assert_eq!(d.act, "auto");
+        assert!(!d.hard_step_claude);
+        assert_eq!(d.control_port, 7480);
+
+        let dir = std::env::temp_dir().join("lh-app-settings");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("settings.json");
+        let mut s = AppSettings::default();
+        s.backend = "openai_compatible".into();
+        s.base_url = Some("http://127.0.0.1:9999".into());
+        s.save(&path).unwrap();
+        let loaded = AppSettings::load(&path);
+        assert_eq!(loaded.backend, "openai_compatible");
+        assert_eq!(loaded.base_url.as_deref(), Some("http://127.0.0.1:9999"));
+        // Corrupt file falls back to defaults, not a panic.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(AppSettings::load(&path).backend, "basalt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_mode_validates_and_moves_state() {
+        let (rt, _log, dir) = test_rt("apply");
+        assert_eq!(rt.snapshot().listen, "always");
+
+        // Invalid values are refused and change nothing.
+        assert!(rt.apply_mode(json!({ "listen": "shout" })).is_err());
+        assert!(rt.apply_mode(json!({ "act": "maybe" })).is_err());
+        assert!(rt.apply_mode(json!({ "backend": "gpt5" })).is_err());
+        assert_eq!(rt.snapshot(), rt.snapshot());
+        assert_eq!(rt.snapshot().listen, "always");
+
+        // Act: live through the runner (Confirm gating is WS3's).
+        let snap = rt.apply_mode(json!({ "act": "confirm" })).unwrap();
+        assert_eq!(snap.act, "confirm");
+        assert_eq!(rt.runner.mode(), Mode::Confirm);
+        rt.apply_mode(json!({ "act": "auto" })).unwrap();
+        assert_eq!(rt.runner.mode(), Mode::Auto);
+
+        // Backend change to a valid-but-incomplete config: openai_compatible
+        // without base_url must fail the rebuild and leave everything old.
+        let err = rt.apply_mode(json!({ "backend": "openai_compatible" }));
+        assert!(err.is_err(), "{err:?}");
+        assert_eq!(rt.snapshot().backend, "basalt", "failed rebuild changes nothing");
+
+        // Settings persisted.
+        let saved = AppSettings::load(&dir.join("settings.json"));
+        assert_eq!(saved.act, "auto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submit_logs_the_user_turn_and_carries_frames() {
+        let (rt, log, dir) = test_rt("submit");
+        // Seed one frame so the perception parts are observable.
+        rt.frames.frames.lock().unwrap().insert(3, b"PNG3".to_vec());
+        rt.frames.ids.lock().unwrap().push(3);
+
+        let input = rt.submit("t-1", "open explorer", "api");
+        assert_eq!(input.task_id, "t-1");
+        assert_eq!(input.transcript, "open explorer");
+        assert_eq!(input.images, vec![b"PNG3".to_vec()]);
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("user_turn"), "{text}");
+        assert!(text.contains("open explorer"), "{text}");
+        assert!(text.contains("\"source\":\"api\"") || text.contains("api"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_store_orders_by_monitor_and_serves_provider() {
+        let store = FrameStore::new();
+        assert!(store.all_png().is_empty());
+        assert!(<FrameStore as FrameProvider>::latest_png(&store, 0).is_none());
+        store.frames.lock().unwrap().insert(1, b"B".to_vec());
+        store.frames.lock().unwrap().insert(0, b"A".to_vec());
+        *store.ids.lock().unwrap() = vec![0, 1];
+        assert_eq!(store.all_png(), vec![b"A".to_vec(), b"B".to_vec()]);
+        assert_eq!(
+            <FrameStore as FrameProvider>::monitor_ids(&store),
+            vec![0, 1]
+        );
+        assert_eq!(
+            <FrameStore as FrameProvider>::latest_png(&store, 1),
+            Some(b"B".to_vec())
+        );
+    }
+
+    #[test]
+    fn png_encoding_matches_dims() {
+        // 2x2 RGBA: red, green, blue, white.
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png = encode_png(&rgba, 2, 2).unwrap();
+        assert_eq!(&png[1..4], b"PNG", "png magic");
+        // Wrong dims are refused, not silently truncated.
+        assert!(encode_png(&rgba, 3, 3).is_err());
+    }
+
+    #[test]
+    fn backend_kind_parsing() {
+        assert_eq!(parse_backend_kind("basalt").unwrap(), BackendKind::Basalt);
+        assert_eq!(
+            parse_backend_kind("openai_compatible").unwrap(),
+            BackendKind::OpenAiCompatible
+        );
+        assert_eq!(
+            parse_backend_kind("claude_cli").unwrap(),
+            BackendKind::ClaudeCli
+        );
+        assert!(parse_backend_kind("GPT5").is_err());
+    }
+}

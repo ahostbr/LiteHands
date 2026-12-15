@@ -28,6 +28,7 @@ pub mod hotkey;
 pub mod input;
 #[cfg(windows)]
 pub mod overlay;
+pub mod ptt_hook;
 pub mod safety;
 #[cfg(windows)]
 pub mod tools;

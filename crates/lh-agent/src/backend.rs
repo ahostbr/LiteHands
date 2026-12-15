@@ -29,6 +29,9 @@ pub enum BackendKind {
     #[default]
     Basalt,
     /// Any OpenAI-compatible server on the LAN/localhost.
+    /// Wire name matches the T5.2 settings value exactly (serde's default
+    /// snake_case would give "open_ai_compatible").
+    #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
     /// The Anthropic Messages API.
     Anthropic,

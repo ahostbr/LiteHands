@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -32,6 +32,33 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// (task_id, transcript) → Result<(), String>. Must return immediately;
 /// the handler owns task threading (D10: one task at a time is the loop's).
 pub type TaskHandler = Arc<dyn Fn(String, String) -> Result<(), String> + Send + Sync>;
+
+/// The mode strip (T5.3): what the UI/tray toggles and what /state reports.
+/// Strings, not enums: the API stays a JSON contract the app's enums map to.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModeSnapshot {
+    /// "always" | "ptt" (lh-voice ListenMode).
+    pub listen: String,
+    /// "auto" | "confirm" (lh-act Mode).
+    pub act: String,
+    /// Backend kind name (basalt | openai_compatible | anthropic | claude_cli | cloud_openai).
+    pub backend: String,
+    /// T5.2 hard-step switch.
+    pub hard_step_claude: bool,
+}
+
+/// Applies a mode change from a JSON body ({"listen"?, "act"?, "backend"?,
+/// "hard_step_claude"?}) and returns the new snapshot. Injected by the app;
+/// must be quick and non-blocking.
+pub type ModeSetter =
+    Arc<dyn Fn(serde_json::Value) -> Result<ModeSnapshot, String> + Send + Sync>;
+
+/// Live per-monitor frames for the "what it sees" thumbnails (T5.3).
+/// Injected by the app; PNG bytes (the same bytes task input encodes).
+pub trait FrameProvider: Send + Sync {
+    fn monitor_ids(&self) -> Vec<u32>;
+    fn latest_png(&self, monitor: u32) -> Option<Vec<u8>>;
+}
 
 pub struct ControlApi {
     port: u16,
@@ -49,6 +76,23 @@ impl ControlApi {
         log: Arc<Log>,
         safety: Arc<Safety>,
         task_handler: TaskHandler,
+        port: u16,
+        token_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::start_full(log, safety, task_handler, None, None, None, port, token_path)
+    }
+
+    /// Full start: the app shell injects the mode setter (T5.3 mode strip)
+    /// and the frame provider (T5.3 thumbnails); both are optional, and the
+    /// routes answer 501/404 honestly when absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_full(
+        log: Arc<Log>,
+        safety: Arc<Safety>,
+        task_handler: TaskHandler,
+        initial_modes: Option<ModeSnapshot>,
+        mode_setter: Option<ModeSetter>,
+        frame_provider: Option<Arc<dyn FrameProvider>>,
         port: u16,
         token_path: Option<PathBuf>,
     ) -> Result<Self, String> {
@@ -71,6 +115,9 @@ impl ControlApi {
             log,
             safety,
             task_handler,
+            mode_setter,
+            modes: Arc::new(Mutex::new(initial_modes)),
+            frame_provider,
             token,
             port: actual_port,
             shutdown: shutdown.clone(),
@@ -120,6 +167,9 @@ struct ServerState {
     log: Arc<Log>,
     safety: Arc<Safety>,
     task_handler: TaskHandler,
+    mode_setter: Option<ModeSetter>,
+    modes: Arc<Mutex<Option<ModeSnapshot>>>,
+    frame_provider: Option<Arc<dyn FrameProvider>>,
     token: String,
     port: u16,
     shutdown: Arc<AtomicBool>,
@@ -251,28 +301,34 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<(), S
         Parsed::Request { method, path, body, authorized } => (method, path, body, authorized),
     };
 
+    // CORS preflight (browsers): the Tauri webview and the LiteSuite panel
+    // are cross-origin to this loopback API. The token is the auth; CORS
+    // only lets those pages read the answer. Preflight never carries the
+    // Authorization header, so this check runs before the auth gate.
+    if method == "OPTIONS" {
+        return respond_options(&mut stream);
+    }
+
+    // Route on the path without any query string (/frame/2?t=... cache bust).
+    let route_path = path.split('?').next().unwrap_or(&path).to_string();
+
     // Auth gate: every route, including /state and the SSE stream.
     if !authorized {
         return respond(&mut stream, 401, &json!({ "error": "unauthorized" }));
     }
 
-    let result = match (method.as_str(), path.as_str()) {
+    let result = match (method.as_str(), route_path.as_str()) {
         ("POST", "/task") => route_task(&mut stream, state, &body),
         ("POST", "/halt") => {
             let already = state.safety.is_halted();
             let _ = state.safety.halt("control-api");
             respond(&mut stream, 200, &json!({ "ok": true, "halted": true, "already_halted": already }))
         }
-        ("GET", "/state") => respond(
-            &mut stream,
-            200,
-            &json!({
-                "ok": true,
-                "halted": state.safety.is_halted(),
-                "port": state.port,
-                "log_path": state.log.path().display().to_string(),
-            }),
-        ),
+        ("POST", "/mode") => route_mode(&mut stream, state, &body),
+        ("GET", "/state") => respond(&mut stream, 200, &state_snapshot(state)),
+        ("GET", p) if p.starts_with("/frame/") => {
+            route_frame(&mut stream, state, &p["/frame/".len()..])
+        }
         ("GET", "/events") => route_events(&mut stream, state),
         _ => respond(&mut stream, 404, &json!({ "error": "not found" })),
     };
@@ -304,7 +360,7 @@ fn route_task(stream: &mut TcpStream, state: &ServerState, body: &[u8]) -> Resul
 
 /// SSE: stream lh-log lines appended from now on (live tail, not history).
 fn route_events(stream: &mut TcpStream, state: &ServerState) -> Result<(), String> {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
     stream.write_all(head.as_bytes()).map_err(|e| format!("sse head: {e}"))?;
     stream.flush().ok();
     let mut offset = std::fs::metadata(state.log.path()).map(|m| m.len()).unwrap_or(0);
@@ -358,7 +414,7 @@ fn respond(stream: &mut TcpStream, status: u16, body: &serde_json::Value) -> Res
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{CORS}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream
@@ -366,6 +422,84 @@ fn respond(stream: &mut TcpStream, status: u16, body: &serde_json::Value) -> Res
         .and_then(|_| stream.write_all(body.as_bytes()))
         .and_then(|_| stream.flush())
         .map_err(|e| format!("respond: {e}"))
+}
+
+/// Shared CORS headers: loopback-only API, token is the auth (T5.5: the
+/// LiteSuite panel loads the same bundle cross-origin).
+const CORS: &str =
+    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: authorization, content-type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS";
+
+fn respond_options(stream: &mut TcpStream) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 204 No Content\r\n{CORS}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("respond options: {e}"))
+}
+
+fn respond_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{CORS}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(bytes))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("respond bytes: {e}"))
+}
+
+fn state_snapshot(state: &ServerState) -> serde_json::Value {
+    let mut v = json!({
+        "ok": true,
+        "halted": state.safety.is_halted(),
+        "port": state.port,
+        "log_path": state.log.path().display().to_string(),
+    });
+    if let Some(modes) = state.modes.lock().unwrap().clone() {
+        v["modes"] = serde_json::to_value(modes).unwrap_or_default();
+    }
+    if let Some(provider) = &state.frame_provider {
+        v["monitors"] = json!(provider.monitor_ids());
+    }
+    v
+}
+
+fn route_mode(stream: &mut TcpStream, state: &ServerState, body: &[u8]) -> Result<(), String> {
+    let Some(setter) = state.mode_setter.clone() else {
+        return respond(stream, 501, &json!({ "error": "mode setting is not wired in this build" }));
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("mode body is not JSON: {e}"))?;
+    match setter(parsed) {
+        Ok(snapshot) => {
+            let v = serde_json::to_value(&snapshot).unwrap_or_default();
+            *state.modes.lock().unwrap() = Some(snapshot);
+            respond(stream, 200, &json!({ "ok": true, "modes": v }))
+        }
+        Err(e) => respond(stream, 400, &json!({ "ok": false, "error": e })),
+    }
+}
+
+fn route_frame(stream: &mut TcpStream, state: &ServerState, id_str: &str) -> Result<(), String> {
+    let Some(provider) = state.frame_provider.clone() else {
+        return respond(stream, 404, &json!({ "error": "no frame provider is wired" }));
+    };
+    let Ok(id) = id_str.parse::<u32>() else {
+        return respond(stream, 400, &json!({ "error": "frame id is not a number" }));
+    };
+    match provider.latest_png(id) {
+        Some(png) => respond_bytes(stream, 200, "OK", "image/png", &png),
+        None => respond(stream, 404, &json!({ "error": format!("no frame for monitor {id}") })),
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +670,115 @@ mod tests {
         assert!(acc.contains("sse-probe"), "log line streamed: {acc}");
         api.stop();
         std::thread::sleep(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T5.3 additions: /mode applies via the injected setter, /state carries
+    /// modes + monitors, /frame serves provider bytes, OPTIONS preflights.
+    #[test]
+    fn mode_frame_and_cors_routes() {
+        let dir = std::env::temp_dir().join("lh-agent-control-extras");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("control-extras", &dir).unwrap());
+        let safety = Safety::new(log.clone(), Some("t-extras".into()));
+        let handler: TaskHandler = Arc::new(|_, _| Ok(()));
+
+        // A tiny fake app state: modes behind a mutex, one fake frame.
+        let modes = Arc::new(Mutex::new(ModeSnapshot {
+            listen: "always".into(),
+            act: "auto".into(),
+            backend: "basalt".into(),
+            hard_step_claude: false,
+        }));
+        let modes2 = modes.clone();
+        let setter: ModeSetter = Arc::new(move |body| {
+            let mut m = modes2.lock().unwrap();
+            if let Some(v) = body.get("listen").and_then(|v| v.as_str()) {
+                if v != "always" && v != "ptt" {
+                    return Err(format!("bad listen: {v}"));
+                }
+                m.listen = v.to_string();
+            }
+            Ok(m.clone())
+        });
+        struct FakeFrames;
+        impl FrameProvider for FakeFrames {
+            fn monitor_ids(&self) -> Vec<u32> {
+                vec![7]
+            }
+            fn latest_png(&self, m: u32) -> Option<Vec<u8>> {
+                // ASCII on purpose: the test reader is lossy text.
+                (m == 7).then(|| b"LHFAKE".to_vec())
+            }
+        }
+
+        let mut api = ControlApi::start_full(
+            log.clone(),
+            safety,
+            handler,
+            Some(ModeSnapshot {
+                listen: "always".into(),
+                act: "auto".into(),
+                backend: "basalt".into(),
+                hard_step_claude: false,
+            }),
+            Some(setter),
+            Some(Arc::new(FakeFrames)),
+            0,
+            Some(dir.join("token")),
+        )
+        .unwrap();
+        let port = api.port();
+        let token = api.token().to_string();
+
+        // /state carries modes + monitors.
+        let (status, body) = http(port, "GET /state HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["modes"]["listen"], json!("always"));
+        assert_eq!(parsed["monitors"], json!([7]));
+
+        // POST /mode applies and echoes the snapshot.
+        let (status, body) =
+            http(port, "POST /mode HTTP/1.1", Some(&token), r#"{"listen":"ptt"}"#);
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["modes"]["listen"], json!("ptt"));
+
+        // Bad value: 400 with the setter's message.
+        let (status, _) = http(port, "POST /mode HTTP/1.1", Some(&token), r#"{"listen":"shout"}"#);
+        assert_eq!(status, 400);
+
+        // /frame serves the provider's bytes (query string ignored).
+        let (status, body) = http(port, "GET /frame/7?t=1 HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 200);
+        assert_eq!(body, "LHFAKE");
+        // Unknown monitor: 404. Bad id: 400.
+        let (status, _) = http(port, "GET /frame/8 HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 404);
+        let (status, _) = http(port, "GET /frame/x HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 400);
+
+        // CORS: OPTIONS preflight answers 204 without a token; the response
+        // carries the allow headers.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream
+            .write_all(
+                b"OPTIONS /mode HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://tauri.localhost\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let resp = String::from_utf8_lossy(&resp).to_string();
+        assert!(resp.starts_with("HTTP/1.1 204"), "preflight: {resp}");
+        assert!(
+            resp.contains("Access-Control-Allow-Origin: *"),
+            "preflight CORS: {resp}"
+        );
+
+        api.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

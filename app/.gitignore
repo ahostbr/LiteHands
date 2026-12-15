@@ -1,0 +1,8 @@
+# Build artifacts
+node_modules/
+dist/
+src-tauri/gen/
+
+# Local build logs and the copied release exe (rebuild: cargo tauri build --no-bundle)
+build.log
+LiteHands.exe
