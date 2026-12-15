@@ -1,0 +1,32 @@
+[package]
+name = "lh-act"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "LiteHands actions + safety: input, overlay, tools, auto/confirm, panic (T1466 WS3, sub-ws3-actions.md)"
+
+[dependencies]
+lh-log = { path = "../lh-log" }
+lh-perceive = { path = "../lh-perceive" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Test stand-in for the WS5 app shell: honors the WS1 app contract
+# (--headless --script, stdin "panic") so the harness --break panic path can
+# prove halt latency and the zero-inputs-after-halt rule end to end.
+[[bin]]
+name = "panic_probe"
+path = "src/bin/panic_probe.rs"
+
+[lints]
+workspace = true
