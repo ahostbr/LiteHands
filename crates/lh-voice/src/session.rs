@@ -1,0 +1,333 @@
+//! The voice session: mic frames → VAD → utterance → STT → turn, plus
+//! barge-in (T4.5), the spoken "stop" → [`lh_act::safety::Safety::halt`]
+//! rule, and typed chat on the same turn path (T4.6).
+//!
+//! Threading: `Session` is single-threaded and synchronous — `feed` runs on
+//! whatever thread delivers mic frames (WS5 wires the capture loop),
+//! `typed_input` on the UI thread. If both can fire concurrently, the caller
+//! serializes them (one mutex or one channel); the crate does not hide that.
+//!
+//! Barge-in budget: frames are classified one 30 ms frame at a time and the
+//! stop is synchronous inside `feed`, so TTS stops within one frame of
+//! speech onset — 30 ms + call cost, inside the 150 ms requirement.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use lh_act::safety::Safety;
+use lh_log::Log;
+
+use crate::modes::{ListenMode, VoiceSettings};
+use crate::stt::{self, SttTransport};
+use crate::tts::{TtsBackend, TtsDispatch, chunk_sentences, clean_for_speech};
+use crate::vad::{FRAME_SAMPLES, SpeechDetector, VadEvent};
+use crate::wav;
+
+/// Where a turn came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnSource {
+    Voice,
+    Typed,
+}
+
+/// The turn path: a final transcript (voice) or typed chat text lands here.
+/// WS5 wires this to the model; tests record.
+pub trait TurnSink: Send + Sync {
+    fn submit_turn(&self, text: String, source: TurnSource);
+}
+
+pub struct Session {
+    log: Arc<Log>,
+    safety: Arc<Safety>,
+    settings: VoiceSettings,
+    stt: Arc<dyn SttTransport>,
+    tts: Arc<dyn TtsBackend>,
+    sink: Arc<dyn TurnSink>,
+    ptt_held: Arc<dyn Fn() -> bool + Send + Sync>,
+    detector: SpeechDetector,
+    /// Samples of the open utterance (from SpeechStart until flush).
+    utterance: Vec<i16>,
+    /// Samples not yet a full frame (session owns the framing so barge-in
+    /// latency is one frame, not one feed chunk).
+    pending: Vec<i16>,
+}
+
+impl Session {
+    pub fn new(
+        log: Arc<Log>,
+        safety: Arc<Safety>,
+        settings: VoiceSettings,
+        stt: Arc<dyn SttTransport>,
+        tts: Arc<dyn TtsBackend>,
+        sink: Arc<dyn TurnSink>,
+        ptt_held: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        let detector = SpeechDetector::new(settings.vad_mode, settings.end_hangover_ms);
+        Self {
+            log,
+            safety,
+            settings,
+            stt,
+            tts,
+            sink,
+            ptt_held,
+            detector,
+            utterance: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn settings(&self) -> &VoiceSettings {
+        &self.settings
+    }
+
+    pub fn set_mode(&mut self, mode: ListenMode) {
+        self.settings.mode = mode;
+        // A mode switch resets the detector: PTT frames must not leak into
+        // an always-listening utterance (or vice versa).
+        self.detector = SpeechDetector::new(self.settings.vad_mode, self.settings.end_hangover_ms);
+        self.utterance.clear();
+        self.pending.clear();
+    }
+
+    /// Feed one chunk of 16 kHz mono mic samples.
+    pub fn feed(&mut self, samples: &[i16]) {
+        if self.safety.is_halted() {
+            return; // halt is terminal for this task (WS3 D7)
+        }
+
+        // PTT gating (T4.2): in Ptt mode the mic only collects while held;
+        // releasing mid-utterance closes it.
+        if self.settings.mode == ListenMode::Ptt && !(self.ptt_held)() {
+            if self.detector.is_in_speech() {
+                self.finalize_utterance();
+            }
+            self.detector =
+                SpeechDetector::new(self.settings.vad_mode, self.settings.end_hangover_ms);
+            self.utterance.clear();
+            self.pending.clear();
+            return;
+        }
+
+        self.pending.extend_from_slice(samples);
+        while self.pending.len() >= FRAME_SAMPLES {
+            let frame: Vec<i16> = self.pending.drain(..FRAME_SAMPLES).collect();
+            let was_in_speech = self.detector.is_in_speech();
+            let events = self.detector.process(&frame);
+
+            // Buffer the frame when it is (part of) an utterance: started
+            // here, already open, or still open after this frame.
+            let started_here = events
+                .iter()
+                .any(|e| matches!(e, VadEvent::SpeechStart { .. }));
+            if was_in_speech || self.detector.is_in_speech() || started_here {
+                self.utterance.extend_from_slice(&frame);
+            }
+
+            for ev in events {
+                match ev {
+                    VadEvent::SpeechStart { .. } => {
+                        let _ = self.log.speech_start();
+                        // T4.5 barge-in: user speech during TTS stops it
+                        // within one frame (30 ms), logs barge_in, and the
+                        // open utterance becomes the new turn.
+                        if self.tts.playing() && self.settings.barge_in {
+                            let _ = self.log.barge_in();
+                            self.tts.stop_playback();
+                        }
+                    }
+                    VadEvent::SpeechEnd { .. } => self.finalize_utterance(),
+                }
+            }
+        }
+        // Leftover partial stays in `pending` for the next feed.
+    }
+
+    /// End of stream (device stopped, task finished): close an open
+    /// utterance so the last words are not dropped.
+    pub fn flush_stream(&mut self) {
+        if self.safety.is_halted() {
+            return;
+        }
+        // Pad the partial frame so the detector sees whole frames.
+        if !self.pending.is_empty() {
+            let take = self.pending.len();
+            self.pending.resize(FRAME_SAMPLES, 0);
+            let frame: Vec<i16> = self.pending.drain(..).collect();
+            let was_in_speech = self.detector.is_in_speech();
+            let events = self.detector.process(&frame);
+            if was_in_speech || self.detector.is_in_speech() {
+                // Only the real samples, not the zero padding.
+                self.utterance.extend_from_slice(&frame[..take]);
+            }
+            for ev in events {
+                if matches!(ev, VadEvent::SpeechEnd { .. }) {
+                    self.finalize_utterance();
+                }
+            }
+        }
+        for ev in self.detector.flush() {
+            if matches!(ev, VadEvent::SpeechEnd { .. }) {
+                self.finalize_utterance();
+            }
+        }
+    }
+
+    /// T4.6 typed chat: the same turn path as a final transcript. The
+    /// spoken-"stop" rule applies here too (same `on_text`).
+    pub fn typed_input(&mut self, text: &str) {
+        if self.safety.is_halted() {
+            return;
+        }
+        self.on_text(text.to_string(), TurnSource::Typed);
+    }
+
+    /// Speak a reply: cleaned, sentence-chunked, dispatched chunk by chunk.
+    /// `Unavailable` on the first chunk means the whole utterance falls to
+    /// the fallback backend (WS5 wires it; v1 logs and stops). A chunk that
+    /// was maybe delivered is NEVER replayed (litesuite_tts semantics).
+    pub fn speak_reply(&mut self, text: &str) {
+        if self.safety.is_halted() {
+            return;
+        }
+        let cleaned = clean_for_speech(text, 600);
+        if cleaned.is_empty() {
+            return;
+        }
+        for chunk in chunk_sentences(&cleaned) {
+            if self.safety.is_halted() {
+                break;
+            }
+            match self.tts.dispatch(&chunk) {
+                TtsDispatch::Spoken => {}
+                TtsDispatch::Unavailable => {
+                    let _ = self.log.emit(
+                        lh_log::Stage::Voice,
+                        "tts_unavailable",
+                        serde_json::json!({ "chunk_len": chunk.len() }),
+                    );
+                    break;
+                }
+                TtsDispatch::RefusedUncertain => break,
+            }
+        }
+    }
+
+    // -- internals ----------------------------------------------------------
+
+    /// Close the open utterance: silence gate → STT → hallucination filter →
+    /// wake phrase → `speech_end` log → turn (or halt).
+    fn finalize_utterance(&mut self) {
+        let utterance = std::mem::take(&mut self.utterance);
+        if utterance.is_empty() {
+            return;
+        }
+        // Silence gate BEFORE the STT call (stt_backend.py lesson: whisper
+        // hallucinates "You" on silent/ultra-short clips).
+        if stt::is_silent(&utterance) {
+            return;
+        }
+        let wav_bytes = wav::write_wav_16k_mono(&utterance);
+        let raw = match self.stt.transcribe_wav(&wav_bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                // A failed take is reported, not retried silently.
+                let _ = self.log.emit(
+                    lh_log::Stage::Voice,
+                    "stt_failed",
+                    serde_json::json!({ "error": e }),
+                );
+                return;
+            }
+        };
+        let text = stt::filter_hallucination(&raw);
+        if text.is_empty() {
+            return;
+        }
+        let _ = self.log.speech_end(&text);
+        if !self.settings.wake_phrase_matches(&text) {
+            return; // heard, but not addressed to us
+        }
+        self.on_text(text, TurnSource::Voice);
+    }
+
+    /// The shared turn path: spoken/typed "stop" alone halts (T4.5);
+    /// anything else is a turn.
+    fn on_text(&mut self, text: String, source: TurnSource) {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return;
+        }
+        // "stop" alone: strip whitespace and surrounding punctuation, compare
+        // case-insensitively. "stop, please" is NOT the stop word.
+        let letters: String = cleaned
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        if letters == "stop" {
+            // Safety first: halt immediately (idempotent, WS3), THEN silence
+            // the current utterance. WS5's "Stopped" TTS must be dispatched
+            // after this point or on a separate channel, or it dies here.
+            let _ = self.safety.halt("spoken stop");
+            self.tts.stop_playback();
+            return;
+        }
+        self.sink.submit_turn(cleaned.to_string(), source);
+    }
+}
+
+/// Convenience: a ptt_held closure that is always false (Always mode never
+/// consults it; Ptt-mode tests inject their own).
+pub fn ptt_never() -> Arc<dyn Fn() -> bool + Send + Sync> {
+    Arc::new(|| false)
+}
+
+/// Convenience: a shared mutable PTT state for tests and the WS5 hotkey
+/// adapter — the hook thread stores press/release, the session thread reads.
+pub struct PttState {
+    held: AtomicBool,
+}
+
+impl PttState {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { held: AtomicBool::new(false) })
+    }
+    pub fn press(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+    pub fn release(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+    /// Consumes an Arc handle and returns a 'static query closure (the
+    /// caller keeps its own handle via clone; the hook thread and the
+    /// session thread share the state through the Arc).
+    pub fn as_query(this: Arc<Self>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let me = this.clone();
+        Arc::new(move || me.held.load(Ordering::SeqCst))
+    }
+}
+
+impl Default for PttState {
+    fn default() -> Self {
+        Self { held: AtomicBool::new(false) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ptt_state_flips() {
+        let s = PttState::new();
+        let q = PttState::as_query(s.clone());
+        assert!(!q());
+        s.press();
+        assert!(q());
+        s.release();
+        assert!(!q());
+    }
+}

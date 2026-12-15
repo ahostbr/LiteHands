@@ -1,0 +1,27 @@
+[package]
+name = "lh-voice"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "LiteHands voice: mic+VAD, always/PTT modes, whisper STT, TTS, barge-in, typed chat (T1466 WS4, sub-ws4-voice.md)"
+
+[dependencies]
+lh-log = { path = "../lh-log" }
+lh-act = { path = "../lh-act" }
+serde_json = { version = "1", features = ["preserve_order"] }
+webrtc-vad = "0.4"
+cpal = "0.18"
+# Plain http to 127.0.0.1 only (whisper.cpp :8080, LiteSuite Voice API :7438):
+# no TLS backend needed. blocking = the session thread owns its requests.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "multipart", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+# SAPI standalone fallback (T4.4): windows-sys 0.59 has no Win32_Media_Speech.
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Media_Speech",
+    "Win32_System_Com",
+] }
+
+[lints]
+workspace = true

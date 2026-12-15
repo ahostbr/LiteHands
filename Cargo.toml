@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lh-log", "crates/lh-perceive", "crates/lh-act", "harness"]
+members = ["crates/lh-log", "crates/lh-perceive", "crates/lh-act", "crates/lh-voice", "harness"]
 
 # The litetui-backends entry below is inert until a member references it
 # (first consumer arrives with WS2+); keep cargo quiet about it in the
