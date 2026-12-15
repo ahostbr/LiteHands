@@ -98,6 +98,9 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
 
     let run_id = format!("harness-{}", lh_log::unix_now_millis() / 1000);
     let log_file = opts.log_dir.join(format!("{}.jsonl", lh_log::date_for_millis(lh_log::unix_now_millis())));
+    // Check and setup paths are anchored at the HARNESS directory (fixtures/,
+    // sandbox/, downloads/ all live under it), not at --root.
+    let anchor = opts.root.join("harness");
 
     let mut raw_lines: Vec<String> = Vec::new();
     let mut task_reports: Vec<TaskReport> = Vec::new();
@@ -106,10 +109,10 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
     for _rep in 1..=opts.repeat.max(1) {
         for (file, task) in &tasks {
             let mut obs = Observed::default();
-            let end = run_task(opts, &run_id, &log_file, file, task, &mut obs);
+            let end = run_task(opts, &run_id, &log_file, file, task, &mut obs, &anchor);
             raw_lines.append(&mut obs.raw);
 
-            let verdict = verdict_for(task, &obs, &opts.root, end);
+            let verdict = verdict_for(task, &obs, &anchor, end);
             let halt = if opts.break_panic {
                 let report = break_report(&obs);
                 if !report.ok {
@@ -197,12 +200,14 @@ fn run_task(
     task_file: &Path,
     task: &TaskDef,
     obs: &mut Observed,
+    anchor: &Path,
 ) -> RunEnd {
     let timeout_s = opts.timeout_override.unwrap_or(task.timeout_s);
+    obs.effective_timeout_s = timeout_s;
 
     // Fresh state before every spawn: copies restore seeded files, removes
     // delete leftovers from previous runs (idempotent --repeat runs).
-    if let Err(e) = apply_setup(&opts.root, task) {
+    if let Err(e) = apply_setup(anchor, task) {
         obs.note_fatal(format!("setup: {e}"));
         return RunEnd::ExitedEarly;
     }
@@ -279,14 +284,14 @@ fn run_task(
 ///   on disk.
 /// - `task_end` present → every check decides; the app's claimed outcome is
 ///   recorded but never trusted (sub-ws1-harness.md outcome rule).
-fn verdict_for(task: &TaskDef, obs: &Observed, root: &Path, end: RunEnd) -> (String, String, Vec<CheckReport>) {
+fn verdict_for(task: &TaskDef, obs: &Observed, anchor: &Path, end: RunEnd) -> (String, String, Vec<CheckReport>) {
     if let Some(fatal) = &obs.fatal {
         return ("fail".to_string(), fatal.clone(), Vec::new());
     }
     match &obs.task_end {
         None => {
             let reason = match end {
-                RunEnd::TimedOut => format!("timeout after {}s without task_end", task.timeout_s),
+                RunEnd::TimedOut => format!("timeout after {}s without task_end", obs.effective_timeout_s),
                 RunEnd::ExitedEarly => "app exited without task_end".to_string(),
                 RunEnd::Completed => unreachable!("task_end is set"),
             };
@@ -296,7 +301,7 @@ fn verdict_for(task: &TaskDef, obs: &Observed, root: &Path, end: RunEnd) -> (Str
             let mut reports = Vec::new();
             let mut failure: Option<String> = None;
             for check in &task.check {
-                let report = checks::evaluate(check, root, &task.vars, &obs.entries);
+                let report = checks::evaluate(check, anchor, &task.vars, &obs.entries);
                 if !report.ok && failure.is_none() {
                     failure = Some(format!("{}: {}", report.kind, report.detail));
                 }
@@ -362,6 +367,9 @@ struct Observed {
     panic_sent_ms: Option<i64>,
     /// Set when the runner itself could not proceed (spawn/tail failure).
     fatal: Option<String>,
+    /// The timeout actually in force (task value or CLI override), for the
+    /// fail reason.
+    effective_timeout_s: u64,
 }
 
 impl Observed {

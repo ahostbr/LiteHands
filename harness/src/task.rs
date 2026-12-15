@@ -27,6 +27,10 @@ pub struct Setup {
 
 /// One task file. Unknown fields are rejected: a typo'd check kind must fail
 /// loudly at load, not silently skip a check.
+///
+/// Path fields (`check.path`, `check.reference`, `setup.copy`, `setup.remove`)
+/// are relative to the HARNESS directory (`<root>/harness`, where `--root`
+/// points), and may carry `{var}` tokens from `vars`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDef {

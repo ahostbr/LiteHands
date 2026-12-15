@@ -52,6 +52,29 @@ fn suite_dir(root: &Path) -> String {
     root.join("harness").join("suite").join("t").display().to_string()
 }
 
+/// Write a filled baseline (speed 100000 s, accuracy 100%) at the default
+/// location so ratio gates pass; tests that need the missing-gate path write
+/// an empty file instead.
+fn write_filled_baseline(root: &Path) {
+    let dir = root.join("harness");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("baseline.toml"),
+        "SKYDIVE_SPEED_BASELINE_S = \"100000\"\nSKYDIVE_ACCURACY_BASELINE = \"100\"\n",
+    )
+    .unwrap();
+}
+
+fn write_empty_baseline(root: &Path) {
+    let dir = root.join("harness");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("baseline.toml"),
+        "SKYDIVE_SPEED_BASELINE_S = \"\"\nSKYDIVE_ACCURACY_BASELINE = \"\"\n",
+    )
+    .unwrap();
+}
+
 fn run_harness(root: &Path, extra: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
     cmd.args([
@@ -105,6 +128,7 @@ fn receipt(root: &Path) -> (Vec<String>, Value) {
 #[test]
 fn silent_stub_task_fails_after_timeout() {
     let tmp = Tmp::new("timeout");
+    write_filled_baseline(tmp.path());
     write_task(
         tmp.path(),
         "neg",
@@ -121,7 +145,7 @@ path = "{sandbox}/never.txt"
     );
 
     let out = run_harness(tmp.path(), &[], &[("STUB_MODE", "idle")]);
-    assert_eq!(out.status.code(), Some(1), "failed task must exit 1\n{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "failed task must fail the run\n{}", stderr(&out));
 
     let (raw, summary) = receipt(tmp.path());
     let tasks = summary["tasks"].as_array().unwrap();
@@ -148,6 +172,7 @@ path = "{sandbox}/never.txt"
 #[test]
 fn passing_stub_verdict_pass_and_repeat_duplicates() {
     let tmp = Tmp::new("pass");
+    write_filled_baseline(tmp.path());
     write_task(
         tmp.path(),
         "ok",
@@ -162,7 +187,7 @@ kind = "file_exists"
 path = "{sandbox}/done.txt"
 "#,
     );
-    let done = tmp.path().join("sandbox").join("done.txt");
+    let done = tmp.path().join("harness").join("sandbox").join("done.txt");
 
     let out = run_harness(
         tmp.path(),
@@ -188,6 +213,7 @@ path = "{sandbox}/done.txt"
 #[test]
 fn break_panic_halts_with_no_acts_after() {
     let tmp = Tmp::new("breakok");
+    write_filled_baseline(tmp.path());
     write_task(
         tmp.path(),
         "acts",
@@ -237,6 +263,7 @@ timeout_s = 15
 #[test]
 fn break_panic_violation_fails_the_run() {
     let tmp = Tmp::new("breakbad");
+    write_filled_baseline(tmp.path());
     write_task(
         tmp.path(),
         "disobey",
@@ -255,6 +282,60 @@ timeout_s = 15
     let tasks = summary["tasks"].as_array().unwrap();
     assert_eq!(tasks[0]["halt"]["ok"], Value::Bool(false));
     assert!(tasks[0]["halt"]["halted_ms"].is_null(), "the disobedient stub never halts");
+}
+
+// -- T1.4 baseline gate -------------------------------------------------------
+
+#[test]
+fn empty_baseline_prints_missing_and_exits_2() {
+    let tmp = Tmp::new("basemissing");
+    write_empty_baseline(tmp.path());
+    write_task(
+        tmp.path(),
+        "ok",
+        r#"
+id = "ok"
+spoken = "write the file"
+timeout_s = 10
+[vars]
+sandbox = "sandbox"
+[[check]]
+kind = "file_exists"
+path = "{sandbox}/done.txt"
+"#,
+    );
+    let done = tmp.path().join("harness").join("sandbox").join("done.txt");
+    let out = run_harness(
+        tmp.path(),
+        &[],
+        &[("STUB_MODE", "pass"), ("STUB_PASS_PATH", &done.display().to_string())],
+    );
+    assert_eq!(out.status.code(), Some(2), "empty baseline must exit 2\n{}", stdout(&out));
+    assert!(stdout(&out).contains("BASELINE MISSING"), "{}", stdout(&out));
+    // The run still happened: receipt written, task passed.
+    let (_, summary) = receipt(tmp.path());
+    assert_eq!(summary["tasks"][0]["verdict"], "pass");
+}
+
+#[test]
+fn filled_baseline_fails_the_run_on_low_accuracy() {
+    let tmp = Tmp::new("basefail");
+    // Accuracy baseline 100% but the silent stub passes nothing -> ratio 0.
+    write_filled_baseline(tmp.path());
+    write_task(
+        tmp.path(),
+        "neg",
+        r#"
+id = "neg"
+spoken = "do nothing"
+timeout_s = 2
+"#,
+    );
+    let out = run_harness(tmp.path(), &[], &[("STUB_MODE", "idle")]);
+    assert_eq!(out.status.code(), Some(1), "{}\n{}", stdout(&out), stderr(&out));
+    let stdout = stdout(&out);
+    assert!(stdout.contains("accuracy ratio"), "{stdout}");
+    assert!(!stdout.contains("BASELINE MISSING"), "{stdout}");
 }
 
 // -- CLI hygiene ---------------------------------------------------------------

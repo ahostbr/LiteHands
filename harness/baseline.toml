@@ -1,0 +1,15 @@
+# Skydive baseline — Ryan fills these in (T1466 D13: "Measure it later").
+#
+# While BOTH are empty (or the file is missing keys), `harness run` prints
+# BASELINE MISSING and exits 2. Nothing blocks on this before Phase 3.
+#
+# Units:
+#   SKYDIVE_SPEED_BASELINE_S   Skydive voice-to-action latency, in SECONDS.
+#   SKYDIVE_ACCURACY_BASELINE  Skydive suite pass rate, in PERCENT (0-100).
+#
+# When filled, the runner prints our p50 latency, pass rate and both ratios,
+# and exits 1 if speed ratio < 0.8 or accuracy ratio < 0.5.
+# (master.md words the speed slot SKYDIVE_SPEED_BASELINE; the sub-plan words
+# it SKYDIVE_SPEED_BASELINE_S. The runner accepts both spellings.)
+SKYDIVE_SPEED_BASELINE_S = ""
+SKYDIVE_ACCURACY_BASELINE = ""

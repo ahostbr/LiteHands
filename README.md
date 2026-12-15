@@ -17,7 +17,9 @@ so (T1466 decision D1). Do not push.
   (`harness/receipts/`, gitignored). `sandbox/` and `downloads/` are runtime
   dirs restored by each task's `[setup]` before spawn, so `--repeat` runs stay
   honest. `stub_app` is the test stand-in for the real `litehands` binary
-  (WS5): same app contract, behavior selected by `STUB_MODE`.
+  (WS5): same app contract, behavior selected by `STUB_MODE`. Task path
+  fields (`check`, `setup`) are relative to `harness/` and accept `{var}`
+  tokens from the task's `[vars]`.
 
 Later workstreams add `crates/lh-perceive`, `crates/lh-act`, `crates/lh-voice`,
 `crates/lh-agent`, and `app/` (Tauri). They are deliberately NOT scaffolded here

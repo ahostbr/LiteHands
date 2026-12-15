@@ -9,10 +9,10 @@
 //! to a directory of `*.toml` tasks. `--app` defaults to `litehands` on PATH
 //! (the real binary lands with WS5); tests point it at the stub.
 //!
-//! Exit codes: 3 usage/internal error; then (WS1 interim, before the T1.4
-//! baseline gate) 1 if any task failed or a `--break panic` assertion was
-//! violated, 0 otherwise. T1.4 inserts the baseline gate: `BASELINE MISSING`
-//! exit 2 while `harness/baseline.toml` is empty.
+//! Exit codes: 3 usage/internal error; 1 if a `--break panic` assertion was
+//! violated or the baseline ratios fail (speed < 0.8x or accuracy < 0.5x);
+//! 2 while `harness/baseline.toml` is empty (BASELINE MISSING, decision D13);
+//! 0 otherwise.
 
 use std::{env, fs, path::PathBuf, process};
 
@@ -47,6 +47,7 @@ fn real_main() -> Result<i32, String> {
     let mut repeat = 1u32;
     let mut timeout: Option<u64> = None;
     let mut break_panic = false;
+    let mut baseline_path: Option<PathBuf> = None;
 
     let rest = &args[1..];
     let mut i = 0;
@@ -62,6 +63,7 @@ fn real_main() -> Result<i32, String> {
             "--root" => root = PathBuf::from(value("--root")?),
             "--log-dir" => log_dir = Some(PathBuf::from(value("--log-dir")?)),
             "--receipts" => receipts = Some(PathBuf::from(value("--receipts")?)),
+            "--baseline" => baseline_path = Some(PathBuf::from(value("--baseline")?)),
             "--repeat" => repeat = value("--repeat")?.parse().map_err(|e| format!("--repeat: {e}"))?,
             "--timeout" => timeout = Some(value("--timeout")?.parse().map_err(|e| format!("--timeout: {e}"))?),
             "--break" => {
@@ -93,6 +95,7 @@ fn real_main() -> Result<i32, String> {
         None => lh_log::log_dir().map_err(|e| format!("no --log-dir and no default: {e}"))?,
     };
     let receipts = receipts.unwrap_or_else(|| root.join("harness").join("receipts"));
+    let baseline_default = root.join("harness").join("baseline.toml");
 
     let opts = Options {
         root,
@@ -128,15 +131,29 @@ fn real_main() -> Result<i32, String> {
     let receipt_path = write_receipt(&opts, &outcome, &suite)?;
     println!("receipt: {}", receipt_path.display());
 
-    // WS1 interim exit rule (T1.4 replaces the tail of this with the
-    // baseline gate: BASELINE MISSING -> 2, ratio checks -> 1/0).
+    // Baseline gate (T1466 D13): empty baseline -> BASELINE MISSING, exit 2.
+    // A break violation outranks the gate: acts after halt fail the run no
+    // matter what the ratios say.
     if outcome.break_violation {
         return Ok(1);
     }
-    if outcome.tasks.iter().any(|t| t.verdict == "fail") {
-        return Ok(1);
+    let baseline_path = baseline_path.unwrap_or(baseline_default);
+    let baseline = harness::baseline::load(&baseline_path)?;
+    let total = outcome.tasks.len() as f64;
+    let passed = outcome.tasks.iter().filter(|t| t.verdict == "pass").count() as f64;
+    let pass_rate = if total > 0.0 { 100.0 * passed / total } else { 0.0 };
+    let gate = harness::baseline::evaluate(&baseline, outcome.p50_latency_ms, pass_rate);
+    for line in &gate.lines {
+        println!("{line}");
     }
-    Ok(0)
+    if gate.missing {
+        println!(
+            "BASELINE MISSING — fill SKYDIVE_SPEED_BASELINE_S and SKYDIVE_ACCURACY_BASELINE in {}",
+            baseline_path.display()
+        );
+        return Ok(2);
+    }
+    Ok(if gate.ok == Some(true) { 0 } else { 1 })
 }
 
 fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> Result<PathBuf, String> {
@@ -170,10 +187,14 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
 fn usage() -> String {
     "usage: harness run --suite <name|dir> [--app <path>] [--break panic] [--repeat <n>]\n\
      \x20          [--timeout <s>] [--root <dir>] [--log-dir <dir>] [--receipts <dir>]\n\
+     \x20          [--baseline <file>]\n\
      \n\
      Runs the task suite headless: spawns the app per task (--headless --script),\n\
      injects the spoken request as text, waits for task_end, checks outcomes on\n\
      disk/geometry, and writes receipts/<ts>.jsonl. Defaults: --app litehands,\n\
-     --root <cwd>, suite <root>/harness/suite/<name>, receipts <root>/harness/receipts."
+     --root <cwd>, suite <root>/harness/suite/<name>, receipts <root>/harness/receipts,\n\
+     baseline <root>/harness/baseline.toml.\n\
+     Exit: 0 ratios ok; 1 break violation or ratio fail; 2 baseline missing;\n\
+     3 usage/internal error."
         .to_string()
 }
