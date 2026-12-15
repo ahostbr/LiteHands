@@ -1,0 +1,28 @@
+[package]
+name = "harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "LiteHands headless task-suite runner (T1466 WS1, sub-ws1-harness.md T1.2/T1.4)"
+
+[dependencies]
+lh-log = { path = "../crates/lh-log" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+toml = "0.8"
+
+[[bin]]
+name = "harness"
+path = "src/main.rs"
+
+# Test fixture: a stand-in for the real `litehands` binary (which does not
+# exist until WS5). The runner's tests drive tasks through this stub via
+# `--app`; STUB_MODE picks its behavior. It is test infrastructure, not
+# shipped product.
+[[bin]]
+name = "stub_app"
+path = "src/bin/stub_app.rs"
+
+[lints]
+workspace = true

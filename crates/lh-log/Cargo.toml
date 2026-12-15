@@ -9,3 +9,6 @@ description = "LiteHands event log: one JSON line per event (T1466 WS1, sub-ws1-
 # preserve_order keeps ts/run_id/stage/event/data in schema order when lines are
 # re-serialized (receipts are read by humans tailing files).
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

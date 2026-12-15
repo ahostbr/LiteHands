@@ -1,0 +1,441 @@
+//! The run loop: spawn the app per task, tail its log, wait for `task_end`,
+//! evaluate checks, collect the receipt.
+//!
+//! App contract (WS5's `litehands` must honor the same contract as the stub):
+//! - argv: `--headless --script <task.toml>`
+//! - env `LITEHANDS_LOG_DIR`: where to write the lh-log file (runner-created)
+//! - env `LITEHANDS_RUN_ID`: run identifier stamped on every log line
+//! - stdin: the line `panic` halts the task (harness `--break panic` stand-in
+//!   for Shift+Esc until WS3 wires the real hotkey)
+//! - the app logs `voice/speech_end` at injection and `task/task_end` when
+//!   the task finishes.
+
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use lh_log::{Entry, Stage, events};
+use serde::Serialize;
+
+use crate::{
+    checks::{self, CheckReport},
+    task::{TaskDef, load_suite},
+};
+
+const POLL: Duration = Duration::from_millis(50);
+/// Extra drain window after `task_end` so trailing lines are not cut off.
+const GRACE: Duration = Duration::from_millis(200);
+
+#[derive(Debug)]
+pub struct Options {
+    /// Anchors check paths (`{var}`-free relative paths resolve here).
+    pub root: PathBuf,
+    /// Directory of `*.toml` task files.
+    pub suite_dir: PathBuf,
+    /// App binary (default `litehands`, resolved on PATH; tests pass the stub).
+    pub app: String,
+    pub log_dir: PathBuf,
+    pub receipts_dir: PathBuf,
+    pub repeat: u32,
+    /// CLI override for every task's `timeout_s`.
+    pub timeout_override: Option<u64>,
+    /// `--break panic`: inject a halt mid-task and assert the receipt.
+    pub break_panic: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HaltReport {
+    /// Wall-clock ms when the runner wrote `panic` to the app's stdin.
+    pub sent_ms: Option<i64>,
+    /// `ts` of the `act/halt` line, ms.
+    pub halted_ms: Option<i64>,
+    /// halted_ms - sent_ms.
+    pub latency_ms: Option<i64>,
+    /// `act` lines (other than `halt`) stamped after the halt. Must be 0.
+    pub acts_after: Option<usize>,
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TaskReport {
+    pub id: String,
+    pub file: String,
+    /// The app's own claimed outcome from `task_end` (None = never logged).
+    pub app_outcome: Option<String>,
+    /// The runner's verdict: checks on disk/geometry decide, not the claim.
+    pub verdict: String,
+    pub reason: String,
+    pub checks: Vec<CheckReport>,
+    pub t_speech_end_ms: Option<i64>,
+    pub t_first_action_ms: Option<i64>,
+    /// t_first_action - t_speech_end.
+    pub latency_ms: Option<i64>,
+    pub halt: Option<HaltReport>,
+}
+
+#[derive(Debug)]
+pub struct RunOutcome {
+    pub run_id: String,
+    pub tasks: Vec<TaskReport>,
+    /// Verbatim log lines of this run (receipt body before the summary).
+    pub raw_lines: Vec<String>,
+    pub p50_latency_ms: Option<i64>,
+    /// True if any `--break panic` assertion failed (halt missing, or acts
+    /// after halt). The run fails when this is set.
+    pub break_violation: bool,
+}
+
+/// Run the whole suite. Returns the outcome; writing the receipt and exit
+/// codes are the caller's (main.rs) job.
+pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
+    let tasks = load_suite(&opts.suite_dir)?;
+    std::fs::create_dir_all(&opts.log_dir).map_err(|e| e.to_string())?;
+
+    let run_id = format!("harness-{}", lh_log::unix_now_millis() / 1000);
+    let log_file = opts.log_dir.join(format!("{}.jsonl", lh_log::date_for_millis(lh_log::unix_now_millis())));
+
+    let mut raw_lines: Vec<String> = Vec::new();
+    let mut task_reports: Vec<TaskReport> = Vec::new();
+    let mut break_violation = false;
+
+    for _rep in 1..=opts.repeat.max(1) {
+        for (file, task) in &tasks {
+            let mut obs = Observed::default();
+            let end = run_task(opts, &run_id, &log_file, file, task, &mut obs);
+            raw_lines.append(&mut obs.raw);
+
+            let verdict = verdict_for(task, &obs, &opts.root, end);
+            let halt = if opts.break_panic {
+                let report = break_report(&obs);
+                if !report.ok {
+                    break_violation = true;
+                }
+                Some(report)
+            } else {
+                None
+            };
+            let latency_ms = obs.first_action_ms.zip(obs.speech_end_ms).map(|(a, s)| a - s);
+            task_reports.push(TaskReport {
+                id: task.id.clone(),
+                file: file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                app_outcome: obs
+                    .task_end
+                    .as_ref()
+                    .and_then(|e| e.data.get("outcome"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                verdict: verdict.0.into(),
+                reason: verdict.1,
+                checks: verdict.2,
+                t_speech_end_ms: obs.speech_end_ms,
+                t_first_action_ms: obs.first_action_ms,
+                latency_ms,
+                halt,
+            });
+        }
+    }
+
+    let latencies: Vec<i64> = task_reports.iter().filter_map(|t| t.latency_ms).collect();
+    Ok(RunOutcome {
+        run_id,
+        p50_latency_ms: median(&latencies),
+        tasks: task_reports,
+        raw_lines,
+        break_violation,
+    })
+}
+
+/// How one task's observation loop ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunEnd {
+    /// `task_end` was logged.
+    Completed,
+    /// Deadline passed; the app was killed.
+    TimedOut,
+    /// The app exited on its own before `task_end`.
+    ExitedEarly,
+}
+
+/// Spawn the app for one task and observe its log until `task_end`, timeout,
+/// or early exit.
+fn run_task(
+    opts: &Options,
+    run_id: &str,
+    log_file: &Path,
+    task_file: &Path,
+    task: &TaskDef,
+    obs: &mut Observed,
+) -> RunEnd {
+    let timeout_s = opts.timeout_override.unwrap_or(task.timeout_s);
+
+    // Pre-create the log file and start tailing AT END-OF-FILE *before*
+    // spawning, so no app line can be missed.
+    let mut tail = match Tail::open_at_end(log_file) {
+        Ok(t) => t,
+        Err(e) => {
+            obs.note_fatal(format!("cannot open log file {}: {e}", log_file.display()));
+            return RunEnd::ExitedEarly;
+        }
+    };
+
+    let mut child = match Command::new(&opts.app)
+        .args(["--headless", "--script", &task_file.display().to_string()])
+        .env(lh_log::LOG_DIR_ENV, &opts.log_dir)
+        .env("LITEHANDS_RUN_ID", run_id)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            obs.note_fatal(format!("cannot spawn app {}: {e}", opts.app));
+            return RunEnd::ExitedEarly;
+        }
+    };
+    let mut stdin = child.stdin.take();
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let end: RunEnd;
+
+    loop {
+        obs.absorb_all(tail.drain(run_id));
+
+        if obs.task_end.is_some() {
+            end = RunEnd::Completed;
+            break;
+        }
+        if opts.break_panic && obs.panic_sent_ms.is_none() && obs.first_action_ms.is_some() {
+            if let Some(si) = stdin.as_mut() {
+                if si.write_all(b"panic\n").is_ok() && si.flush().is_ok() {
+                    obs.panic_sent_ms = Some(lh_log::unix_now_millis());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            end = RunEnd::TimedOut;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            end = RunEnd::ExitedEarly;
+            break;
+        }
+        thread::sleep(POLL);
+    }
+
+    if end != RunEnd::TimedOut {
+        // Drain whatever the app wrote around its task_end, then reap.
+        thread::sleep(GRACE);
+        obs.absorb_all(tail.drain(run_id));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    end
+}
+
+/// Verdict: `(verdict, reason, check reports)`.
+///
+/// - No `task_end` → fail (timeout, or app exited without one); checks are
+///   not evaluated — a task that never completed cannot pass, whatever sits
+///   on disk.
+/// - `task_end` present → every check decides; the app's claimed outcome is
+///   recorded but never trusted (sub-ws1-harness.md outcome rule).
+fn verdict_for(task: &TaskDef, obs: &Observed, root: &Path, end: RunEnd) -> (String, String, Vec<CheckReport>) {
+    if let Some(fatal) = &obs.fatal {
+        return ("fail".to_string(), fatal.clone(), Vec::new());
+    }
+    match &obs.task_end {
+        None => {
+            let reason = match end {
+                RunEnd::TimedOut => format!("timeout after {}s without task_end", task.timeout_s),
+                RunEnd::ExitedEarly => "app exited without task_end".to_string(),
+                RunEnd::Completed => unreachable!("task_end is set"),
+            };
+            ("fail".to_string(), reason, Vec::new())
+        }
+        Some(_) => {
+            let mut reports = Vec::new();
+            let mut failure: Option<String> = None;
+            for check in &task.check {
+                let report = checks::evaluate(check, root, &task.vars, &obs.entries);
+                if !report.ok && failure.is_none() {
+                    failure = Some(format!("{}: {}", report.kind, report.detail));
+                }
+                reports.push(report);
+            }
+            match failure {
+                Some(detail) => ("fail".to_string(), detail, reports),
+                None => (
+                    "pass".to_string(),
+                    format!("all {} checks ok", reports.len()),
+                    reports,
+                ),
+            }
+        }
+    }
+}
+
+fn break_report(obs: &Observed) -> HaltReport {
+    let halted_ms = obs.halt.as_ref().and_then(|h| h.millis().ok());
+    let acts_after = halted_ms.map(|hm| {
+        obs.entries
+            .iter()
+            .filter(|e| {
+                e.stage == Stage::Act
+                    && e.event != events::HALT
+                    && e.millis().ok().is_some_and(|m| m > hm)
+            })
+            .count()
+    });
+    let ok = halted_ms.is_some() && acts_after == Some(0);
+    HaltReport {
+        sent_ms: obs.panic_sent_ms,
+        halted_ms,
+        latency_ms: halted_ms.zip(obs.panic_sent_ms).map(|(h, s)| h - s),
+        acts_after,
+        ok,
+    }
+}
+
+fn median(values: &[i64]) -> Option<i64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    Some(if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2
+    })
+}
+
+/// Everything observed for one task, in arrival (file) order.
+#[derive(Default)]
+struct Observed {
+    entries: Vec<Entry>,
+    raw: Vec<String>,
+    task_end: Option<Entry>,
+    halt: Option<Entry>,
+    speech_end_ms: Option<i64>,
+    first_action_ms: Option<i64>,
+    panic_sent_ms: Option<i64>,
+    /// Set when the runner itself could not proceed (spawn/tail failure).
+    fatal: Option<String>,
+}
+
+impl Observed {
+    fn absorb_all(&mut self, drained: Vec<(Entry, String)>) {
+        for (entry, line) in drained {
+            self.raw.push(line);
+            self.classify(&entry);
+            self.entries.push(entry);
+        }
+    }
+
+    fn classify(&mut self, e: &Entry) {
+        match (e.stage, e.event.as_str()) {
+            (Stage::Voice, events::SPEECH_END) => {
+                if self.speech_end_ms.is_none() {
+                    self.speech_end_ms = e.millis().ok();
+                }
+            }
+            (Stage::Act, ev) if ev != events::HALT => {
+                if self.first_action_ms.is_none() {
+                    self.first_action_ms = e.millis().ok();
+                }
+            }
+            (Stage::Act, events::HALT) => {
+                if self.halt.is_none() {
+                    self.halt = Some(e.clone());
+                }
+            }
+            _ => {}
+        }
+        if e.stage == Stage::Task && e.event == events::TASK_END && self.task_end.is_none() {
+            self.task_end = Some(e.clone());
+        }
+    }
+
+    fn note_fatal(&mut self, msg: String) {
+        self.fatal = Some(msg);
+    }
+}
+
+/// Line-oriented tail of a shared log file, starting at end-of-file.
+/// Reads only complete (newline-terminated) lines; partial trailing bytes
+/// stay pending for the next drain. JSON is ASCII-safe at line granularity:
+/// a line is only decoded once its `\n` has arrived.
+struct Tail {
+    file: File,
+    pending: Vec<u8>,
+}
+
+impl Tail {
+    fn open_at_end(path: &Path) -> std::io::Result<Self> {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true) // create requires write access
+            .create(true)
+            .open(path)?;
+        file.seek(SeekFrom::End(0))?;
+        if std::env::var("LH_HARNESS_DEBUG").is_ok() {
+            eprintln!("[tail] opened {} at cursor {:?}", path.display(), file.stream_position()?);
+        }
+        Ok(Self { file, pending: Vec::new() })
+    }
+
+    /// Read newly arrived lines; keep only entries whose `run_id` matches.
+    /// Foreign-run lines (earlier runs the same day), unparseable junk and
+    /// read errors are skipped, never fatal: a missed line surfaces as the
+    /// task's timeout verdict, not a harness crash.
+    fn drain(&mut self, run_id: &str) -> Vec<(Entry, String)> {
+        let mut buf = [0u8; 8192];
+        let mut out = Vec::new();
+        loop {
+            match self.file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if std::env::var("LH_HARNESS_DEBUG").is_ok() {
+                        eprintln!("[tail] read {n} bytes");
+                    }
+                    self.pending.extend_from_slice(&buf[..n]);
+                }
+                Err(e) => {
+                    if std::env::var("LH_HARNESS_DEBUG").is_ok() {
+                        eprintln!("[tail] read error: {e}");
+                    }
+                    break;
+                }
+            }
+        }
+        while let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
+            // Slice off the newline BEFORE decoding; do not pop again.
+            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]).into_owned();
+            if line.trim().is_empty() {
+                continue;
+            }
+            match lh_log::parse_line(&line) {
+                Ok(entry) if entry.run_id == run_id => out.push((entry, line)),
+                Ok(entry) => {
+                    if std::env::var("LH_HARNESS_DEBUG").is_ok() {
+                        eprintln!("[tail] skipping foreign run_id {:?}", entry.run_id);
+                    }
+                }
+                Err(e) => {
+                    if std::env::var("LH_HARNESS_DEBUG").is_ok() {
+                        eprintln!("[tail] unparseable line: {e}: {line}");
+                    }
+                }
+            }
+        }
+        out
+    }
+}
