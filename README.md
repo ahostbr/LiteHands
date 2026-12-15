@@ -43,3 +43,9 @@ Touched-crate tests only during development; never a full-suite run.
 - No keys, tokens, or machine-absolute paths in committed files.
 - Suite outcomes are checked on disk or by geometry — never from the model's
   own words alone (sub-ws1-harness.md).
+- Every capture a test or example makes is DELETED at its end, no exceptions
+  (Sentinel ruling 2026-12-15). `grab_all` waits for Enter so a human can look
+  during the run, then deletes.
+- Capture caveat (Sentinel ruling 2026-12-15): GDI BitBlt can come back BLACK
+  for some fullscreen DirectX / protected windows. v1 ships GDI; if a suite
+  task hits a black capture, we revisit Windows Graphics Capture.

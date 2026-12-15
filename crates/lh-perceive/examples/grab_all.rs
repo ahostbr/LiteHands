@@ -1,8 +1,9 @@
 //! `grab_all` — live verification artifact (sub-ws2-perception.md):
 //! writes one PNG per monitor and logs one `perceive/frame` line each.
 //!
-//! Captures land ONLY in the chosen dir (default `%TEMP%\lh-perceive-grab`);
-//! MANUAL: open each PNG and check it shows that monitor.
+//! Sentinel ruling 2026-12-15: every capture a test or example makes is
+//! DELETED at its end, no exceptions. So this example prints the paths,
+//! waits for Enter (a human can look during the run), then deletes.
 //!
 //! cargo run -p lh-perceive --example grab_all -- --out <dir>
 
@@ -43,5 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!("run_id {run_id}; log {}", log.path().display());
+    println!("captures in {} — press Enter to DELETE them (Sentinel ruling: no capture outlives its run)", out.display());
+    let mut sink = String::new();
+    let _ = std::io::stdin().read_line(&mut sink);
+    std::fs::remove_dir_all(&out)?;
+    println!("captures deleted");
     Ok(())
 }
