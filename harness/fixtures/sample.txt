@@ -1,0 +1,4 @@
+LiteHands sample download for T1466 WS1 browser-2.
+If this file lands in the download dir with the same SHA-256 as
+harness/fixtures/sample.txt, the download worked. Outcomes are checked on
+disk, never from the model's own words.

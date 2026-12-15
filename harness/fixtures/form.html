@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LiteHands fixture form (T1466 WS1)</title>
+<style>
+  /* Dark theme only — master.md rule. */
+  body { font-family: sans-serif; margin: 2rem; background: #1e1e1e; color: #eee; }
+  label { display: block; margin-top: 0.75rem; }
+  input, textarea { width: 22rem; padding: 0.3rem; }
+  button { margin-top: 1rem; padding: 0.4rem 1.2rem; }
+  a.dl { color: #66ccff; }
+</style>
+</head>
+<body>
+<h1>Fixture form — browser-1 / browser-2</h1>
+
+<form id="f">
+  <label>Name <input name="name" required></label>
+  <label>Email <input name="email" type="email" required></label>
+  <label>Message <textarea name="message" required></textarea></label>
+  <button type="submit">Submit</button>
+</form>
+
+<p><a class="dl" id="dl-sample" href="sample.txt" download>Download sample.txt</a></p>
+
+<script>
+// A file:// page cannot write to disk directly, so "submitting" triggers a
+// DOWNLOAD of submitted.json holding the form values. The harness then checks
+// {download}/submitted.json ON DISK — outcomes are never taken from the
+// model's own words (sub-ws1-harness.md). The browser's download dir must be
+// the task's {download} var (WS3/WS5 app contract).
+document.getElementById('f').addEventListener('submit', function (ev) {
+  ev.preventDefault();
+  var d = new FormData(ev.target);
+  var payload = JSON.stringify({
+    name: d.get('name'),
+    email: d.get('email'),
+    message: d.get('message')
+  }, null, 2);
+  var blob = new Blob([payload], { type: 'application/json' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'submitted.json';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+});
+</script>
+</body>
+</html>

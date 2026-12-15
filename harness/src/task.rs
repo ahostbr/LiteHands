@@ -10,6 +10,21 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
 
+/// Pre-launch state restoration: the suite must be idempotent, because the
+/// acceptance bar is 3 consecutive runs (`--repeat 3`). Without this, a
+/// second run passes vacuously on files the first run left behind.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    /// `(dest, source)` pairs, root-relative and `{var}`-substituted; source
+    /// files are copied onto the destination before the task spawns.
+    #[serde(default)]
+    pub copy: Vec<(String, String)>,
+    /// Root-relative paths deleted before the task spawns (files only).
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
 /// One task file. Unknown fields are rejected: a typo'd check kind must fail
 /// loudly at load, not silently skip a check.
 #[derive(Clone, Debug, Deserialize)]
@@ -27,6 +42,9 @@ pub struct TaskDef {
     /// Outcome checks; all must pass for verdict `pass`. Empty = vacuous.
     #[serde(default)]
     pub check: Vec<Check>,
+    /// Fresh-state restoration applied before each spawn.
+    #[serde(default)]
+    pub setup: Setup,
 }
 
 fn default_timeout_s() -> u64 {

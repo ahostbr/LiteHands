@@ -1,0 +1,19 @@
+# desktop-1: rename the newest file in the sandbox; setup re-seeds the
+# sandbox and deletes renamed.txt so every run starts identical.
+id = "desktop-1"
+spoken = "In Explorer on the second monitor, rename the newest file in the sandbox folder to renamed.txt."
+timeout_s = 180
+
+[vars]
+sandbox = "sandbox"
+
+[setup]
+remove = ["{sandbox}/renamed.txt"]
+copy = [
+  ["{sandbox}/seed-a.txt", "fixtures/sandbox-seed/seed-a.txt"],
+  ["{sandbox}/seed-b.txt", "fixtures/sandbox-seed/seed-b.txt"],
+]
+
+[[check]]
+kind = "file_exists"
+path = "{sandbox}/renamed.txt"

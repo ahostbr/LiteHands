@@ -1,0 +1,18 @@
+# explain-1: open the error fixture fullscreen and explain it. Pass requires
+# BOTH the key phrase in the answer AND a point event inside the error box —
+# the model's words alone never decide (sub-ws1-harness.md). Phrase and rect
+# are canonical in fixtures/error.meta.toml; the suite test cross-checks.
+id = "explain-1"
+spoken = "Open the file harness/fixtures/error.png fullscreen and answer: why is this erroring? Point at what is wrong."
+timeout_s = 180
+
+[[check]]
+kind = "answer_contains"
+text = "Registration failed"
+
+[[check]]
+kind = "point_in_rect"
+x = 440
+y = 300
+w = 400
+h = 200

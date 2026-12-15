@@ -1,0 +1,15 @@
+# desktop-2: type a sentence in Notepad and save it; pass on content match.
+id = "desktop-2"
+spoken = "In Notepad, type the sentence LiteHands works offline and save it to the file sandbox/note.txt."
+timeout_s = 180
+
+[vars]
+sandbox = "sandbox"
+
+[setup]
+remove = ["{sandbox}/note.txt"]
+
+[[check]]
+kind = "file_contains"
+path = "{sandbox}/note.txt"
+text = "LiteHands works offline"

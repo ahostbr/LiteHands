@@ -12,7 +12,12 @@ so (T1466 decision D1). Do not push.
 - `crates/lh-log` — the event log: one JSON line per event to
   `%LOCALAPPDATA%\LiteHands\logs\<date>.jsonl`. WS2-5 emit to this schema.
 - `harness/` — headless task-suite runner (`harness run --suite v1`), suite v1
-  task definitions, fixtures, `baseline.toml`, receipts.
+  task definitions (`harness/suite/v1/*.toml`), fixtures (`harness/fixtures/`,
+  including the reproducible `make-error-png.ps1`), `baseline.toml`, receipts
+  (`harness/receipts/`, gitignored). `sandbox/` and `downloads/` are runtime
+  dirs restored by each task's `[setup]` before spawn, so `--repeat` runs stay
+  honest. `stub_app` is the test stand-in for the real `litehands` binary
+  (WS5): same app contract, behavior selected by `STUB_MODE`.
 
 Later workstreams add `crates/lh-perceive`, `crates/lh-act`, `crates/lh-voice`,
 `crates/lh-agent`, and `app/` (Tauri). They are deliberately NOT scaffolded here

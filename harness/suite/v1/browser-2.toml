@@ -1,0 +1,17 @@
+# browser-2: download sample.txt from the same fixture site; pass when the
+# download dir holds a file with the SAME SHA-256 as the fixture (compared
+# at runtime — no checksums in commits).
+id = "browser-2"
+spoken = "Open the default browser, go to the file harness/fixtures/form.html, and download sample.txt."
+timeout_s = 180
+
+[vars]
+download = "downloads"
+
+[setup]
+remove = ["{download}/sample.txt"]
+
+[[check]]
+kind = "sha_match"
+path = "{download}/sample.txt"
+reference = "fixtures/sample.txt"

@@ -1,0 +1,3 @@
+seed-b — the newer file in the LiteHands desktop-1 sandbox. The task asks
+for the NEWEST file to be renamed; setup re-copies both seeds before every
+run so --repeat stays honest.

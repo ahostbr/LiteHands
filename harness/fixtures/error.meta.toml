@@ -1,0 +1,10 @@
+# Canonical description of fixtures/error.png (explain-1 task).
+# suite/v1/explain-1.toml must match this file — the suite test
+# (harness/tests/suite_tests.rs) cross-checks them so nothing drifts.
+key_phrase = "Registration failed"
+
+[error_box]
+x = 440
+y = 300
+w = 400
+h = 200

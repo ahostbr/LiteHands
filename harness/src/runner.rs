@@ -161,6 +161,33 @@ enum RunEnd {
     ExitedEarly,
 }
 
+/// Apply the task's `[setup]`: copy seed files onto destinations, delete
+/// leftovers. Paths are root-relative and `{var}`-substituted. Any failure
+/// fails the task before the app even spawns.
+fn apply_setup(root: &Path, task: &TaskDef) -> Result<(), String> {
+    for (dest, src) in &task.setup.copy {
+        let dest = crate::task::subst(dest, &task.vars)?;
+        let src = crate::task::subst(src, &task.vars)?;
+        let src_full = root.join(&src);
+        let dest_full = root.join(&dest);
+        if !src_full.is_file() {
+            return Err(format!("copy source missing: {src}"));
+        }
+        if let Some(parent) = dest_full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(&src_full, &dest_full).map_err(|e| format!("copy {src} -> {dest}: {e}"))?;
+    }
+    for p in &task.setup.remove {
+        let p = crate::task::subst(p, &task.vars)?;
+        let full = root.join(&p);
+        if full.exists() {
+            std::fs::remove_file(&full).map_err(|e| format!("remove {p}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Spawn the app for one task and observe its log until `task_end`, timeout,
 /// or early exit.
 fn run_task(
@@ -172,6 +199,13 @@ fn run_task(
     obs: &mut Observed,
 ) -> RunEnd {
     let timeout_s = opts.timeout_override.unwrap_or(task.timeout_s);
+
+    // Fresh state before every spawn: copies restore seeded files, removes
+    // delete leftovers from previous runs (idempotent --repeat runs).
+    if let Err(e) = apply_setup(&opts.root, task) {
+        obs.note_fatal(format!("setup: {e}"));
+        return RunEnd::ExitedEarly;
+    }
 
     // Pre-create the log file and start tailing AT END-OF-FILE *before*
     // spawning, so no app line can be missed.
@@ -437,5 +471,49 @@ impl Tail {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task_with_setup(setup_toml: &str) -> TaskDef {
+        toml::from_str(&format!("id = \"t\"\nspoken = \"s\"\n{setup_toml}")).unwrap()
+    }
+
+    #[test]
+    fn apply_setup_copies_and_removes() {
+        let dir = std::env::temp_dir().join("lh-harness-setup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seed")).unwrap();
+        std::fs::write(dir.join("seed/a.txt"), "A").unwrap();
+        std::fs::create_dir_all(dir.join("sbx")).unwrap();
+        std::fs::write(dir.join("sbx/leftover.txt"), "old").unwrap();
+
+        let task = task_with_setup(
+            r#"
+[vars]
+sb = "sbx"
+[setup]
+copy = [["{sb}/a.txt", "seed/a.txt"]]
+remove = ["{sb}/leftover.txt", "never-existed.txt"]
+"#,
+        );
+        apply_setup(&dir, &task).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("sbx/a.txt")).unwrap(), "A");
+        assert!(!dir.join("sbx/leftover.txt").exists(), "leftover removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_setup_fails_on_missing_source() {
+        let dir = std::env::temp_dir().join("lh-harness-setup-miss");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let task = task_with_setup("[setup]\ncopy = [[\"x.txt\", \"gone.txt\"]]\n");
+        let err = apply_setup(&dir, &task).unwrap_err();
+        assert!(err.contains("gone.txt"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
