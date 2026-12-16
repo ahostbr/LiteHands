@@ -80,15 +80,17 @@ pub fn evaluate(check: &Check, root: &Path, vars: &std::collections::BTreeMap<St
             }
         }
         Check::PointInRect { x, y, w, h } => {
-            // Geometry: any act/point event of this run inside the rect.
-            // Points carry no task_id by schema; the suite runs one task at
-            // a time, so run-scoped matching is unambiguous.
-            let hit = entries.iter().find(|e| {
-                e.stage == Stage::Act && e.event == events::POINT && inside(e, *x, *y, *w, *h)
+            // Geometry: any act line of this run that points somewhere
+            // inside the rect: a point or click, or a mark drawn on the
+            // overlay (ring centre, arrow tip, box centre) — pointing "with
+            // the marker" is pointing. Run-scoped: the suite runs one task
+            // at a time.
+            let hit = entries.iter().find_map(|e| {
+                pointed_at(e).filter(|(px, py)| *px >= *x && *px < x + w && *py >= *y && *py < y + h).map(|p| (e, p))
             });
             match hit {
-                Some(e) => Ok(format!("point ({}, {}) inside rect ({x},{y},{w}x{h})", e.data["x"], e.data["y"])),
-                None => Err(format!("no point event inside rect ({x},{y},{w}x{h})")),
+                Some((e, (px, py))) => Ok(format!("{} at ({px}, {py}) inside rect ({x},{y},{w}x{h})", e.event)),
+                None => Err(format!("nothing pointed inside rect ({x},{y},{w}x{h})")),
             }
         }
         Check::AnswerContains { text } => {
@@ -114,12 +116,26 @@ pub fn evaluate(check: &Check, root: &Path, vars: &std::collections::BTreeMap<St
     }
 }
 
-fn inside(entry: &Entry, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
-    let (Some(px), Some(py)) = (entry.data["x"].as_i64(), entry.data["y"].as_i64()) else {
-        return false;
-    };
-    let (px, py) = (px as i32, py as i32);
-    px >= rx && px < rx + rw && py >= ry && py < ry + rh
+/// Where an act line points, in desktop pixels: point/click at (x, y); a
+/// drawn ring at (x, y), an arrow at its tip, a box at its centre.
+fn pointed_at(entry: &Entry) -> Option<(i32, i32)> {
+    if entry.stage != Stage::Act {
+        return None;
+    }
+    let xy = |v: &serde_json::Value| Some((v["x"].as_i64()? as i32, v["y"].as_i64()? as i32));
+    match entry.event.as_str() {
+        events::POINT | events::CLICK => xy(&entry.data),
+        events::DRAW => {
+            let at = xy(&entry.data)?;
+            match (entry.data["kind"].as_str()?, xy(&entry.data["to"])) {
+                ("ring", _) => Some(at),
+                ("arrow", Some(tip)) => Some(tip),
+                ("box", Some(corner)) => Some(((at.0 + corner.0) / 2, (at.1 + corner.1) / 2)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -243,6 +259,28 @@ mod tests {
         // Exclusive upper bound: (100,100) is OUTSIDE a 100x100 rect at 0,0.
         let edge = evaluate(&Check::PointInRect { x: 0, y: 0, w: 100, h: 100 }, Path::new("."), &vars(), &[point_entry(100, 100)]);
         assert!(!edge.ok);
+    }
+
+    fn draw_entry(data: serde_json::Value) -> Entry {
+        Entry { event: events::DRAW.into(), data, ..point_entry(0, 0) }
+    }
+
+    /// Qwen4, asked to "point at what is wrong", drew an arrow (2026-12-16
+    /// smoke): its tip is where it points.
+    #[test]
+    fn drawn_marks_point_too() {
+        let rect = Check::PointInRect { x: 440, y: 300, w: 400, h: 200 };
+        let check = |e: Entry| evaluate(&rect, Path::new("."), &vars(), &[e]).ok;
+        assert!(check(draw_entry(json!({ "kind": "arrow", "x": 360, "y": 470, "to": { "x": 510, "y": 345 } }))), "arrow tip inside");
+        assert!(!check(draw_entry(json!({ "kind": "arrow", "x": 510, "y": 345, "to": { "x": 10, "y": 10 } }))), "only the tip counts");
+        assert!(check(draw_entry(json!({ "kind": "ring", "x": 600, "y": 400, "to": null }))), "ring centre");
+        assert!(check(draw_entry(json!({ "kind": "box", "x": 450, "y": 310, "to": { "x": 830, "y": 490 } }))), "box centre");
+        let mut click = point_entry(600, 400);
+        click.event = events::CLICK.into();
+        assert!(check(click));
+        let mut other = point_entry(600, 400);
+        other.event = events::SCROLL.into();
+        assert!(!check(other), "a scroll is not pointing");
     }
 
     #[test]

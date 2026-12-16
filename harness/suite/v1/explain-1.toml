@@ -11,7 +11,7 @@ timeout_s = 180
 
 [[check]]
 kind = "answer_contains"
-text = "Registration failed"
+text = "0x80040154"
 
 [[check]]
 kind = "point_in_rect"

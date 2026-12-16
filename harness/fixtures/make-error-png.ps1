@@ -1,7 +1,7 @@
 # Regenerates fixtures/error.png for the explain-1 task. Run from anywhere:
 #   pwsh -File harness/fixtures/make-error-png.ps1
-# The error dialog's rectangle (440,300 400x200) and the key phrase
-# "Registration failed" are CANONICAL: error.meta.toml and
+# The error dialog's rectangle (440,300 400x200) and the key phrase, the
+# code "0x80040154" in the dialog text, are CANONICAL: error.meta.toml and
 # suite/v1/explain-1.toml must agree with this script — the suite test
 # cross-checks them so nothing can drift silently.
 param([string]$Out = (Join-Path $PSScriptRoot "error.png"))
@@ -35,7 +35,7 @@ $g.FillEllipse((New-Object System.Drawing.SolidBrush([System.Drawing.Color]::Fro
 $g.DrawLine([System.Drawing.Pens]::White, 470, 335, 490, 355)
 $g.DrawLine([System.Drawing.Pens]::White, 490, 335, 470, 355)
 
-# Key phrase (canonical: "Registration failed") + detail line.
+# The checked key phrase is the code 0x80040154 (error.meta.toml) + detail line.
 $textFont = New-Object System.Drawing.Font('Segoe UI', 11)
 $g.DrawString('Registration failed: code 0x80040154.', $textFont, [System.Drawing.Brushes]::Black, 515, 330)
 $g.DrawString('The component could not be initialized.', $textFont, (New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(90, 90, 90))), 515, 356)
@@ -49,4 +49,4 @@ $g.DrawString('OK', $textFont, [System.Drawing.Brushes]::Black, 768, 444)
 $g.Dispose()
 $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
-Write-Output "wrote $Out (${w}x${h}); error box = 440,300 400x200; key phrase = 'Registration failed'"
+Write-Output "wrote $Out (${w}x${h}); error box = 440,300 400x200; key phrase = '0x80040154'"

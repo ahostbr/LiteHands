@@ -1,7 +1,11 @@
 # Canonical description of fixtures/error.png (explain-1 task).
 # suite/v1/explain-1.toml must match this file — the suite test
 # (harness/tests/suite_tests.rs) cross-checks them so nothing drifts.
-key_phrase = "Registration failed"
+# The error code the dialog shows ("Registration failed: code 0x80040154.").
+# Only a model that read the dialog can quote it; the words "Registration
+# failed" were too strict for a correct paraphrase (Qwen4 smoke, 2026-12-16:
+# "the error code 0x80040154 ... Class not registered").
+key_phrase = "0x80040154"
 
 # In the image's own pixels (the PNG is 1280x800).
 [error_box]
