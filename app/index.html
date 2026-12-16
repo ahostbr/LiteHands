@@ -36,6 +36,13 @@
     </div>
   </header>
 
+  <div id="confirm-bar" hidden>
+    <span class="confirm-label">Waiting for your yes:</span>
+    <span id="confirm-summary"></span>
+    <button id="confirm-yes" type="button">Yes</button>
+    <button id="confirm-no" class="danger" type="button">No</button>
+  </div>
+
   <main>
     <section id="transcript" aria-label="chat transcript"></section>
     <aside id="side">
@@ -47,7 +54,7 @@
   </main>
 
   <footer>
-    <textarea id="input" rows="2" placeholder="Tell LiteHands what to do&#8230; (Enter sends, Shift+Enter newline)"></textarea>
+    <textarea id="input" rows="2" placeholder="Tell LiteHands what to do&#8230; (Enter sends, Shift+Enter newline; stop, resume, yes, no)"></textarea>
     <button id="send-btn" type="button">Send</button>
   </footer>
 

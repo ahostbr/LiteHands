@@ -6,12 +6,15 @@ import {
   API,
   LogEntry,
   Modes,
+  Pending,
   State,
   fetchFrame,
   getState,
   openEvents,
+  postConfirm,
   postHalt,
   postMode,
+  postResume,
   postTask,
 } from "./api.js";
 
@@ -34,11 +37,20 @@ const listenAlways = $<HTMLButtonElement>("listen-always");
 const listenPtt = $<HTMLButtonElement>("listen-ptt");
 const actAuto = $<HTMLButtonElement>("act-auto");
 const actConfirm = $<HTMLButtonElement>("act-confirm");
+const confirmBar = $<HTMLElement>("confirm-bar");
+const confirmSummary = $<HTMLElement>("confirm-summary");
+const confirmYes = $<HTMLButtonElement>("confirm-yes");
+const confirmNo = $<HTMLButtonElement>("confirm-no");
 
 let modes: Modes | null = null;
 let monitors: number[] = [];
 let connected = false;
+let halted = false;
+let pending: Pending | null = null;
 let eventsHandle: { close: () => void } | null = null;
+// Bumped per stream: a closed stream's late onDown must not reconnect.
+let eventsGen = 0;
+let reconnectTimer: number | null = null;
 const frameUrls = new Map<number, string>();
 
 // -- rendering ---------------------------------------------------------------
@@ -80,9 +92,18 @@ function renderModes(): void {
   hardStep.checked = modes.hard_step_claude;
 }
 
-function renderStatus(halted: boolean): void {
-  haltBtn.classList.toggle("halted", halted);
-  haltBtn.textContent = halted ? "Halted" : "Halt";
+/** While halted the button resumes: only an explicit resume ends a halt. */
+function renderStatus(isHalted: boolean): void {
+  halted = isHalted;
+  haltBtn.classList.toggle("halted", isHalted);
+  haltBtn.textContent = isHalted ? "Resume" : "Halt";
+  haltBtn.title = isHalted ? "LiteHands is halted. Resume lets it act again." : "Stop everything (Shift+Esc)";
+}
+
+function renderPending(p: Pending | null): void {
+  pending = p;
+  confirmBar.hidden = p === null;
+  confirmSummary.textContent = p ? p.summary : "";
 }
 
 function setConnected(on: boolean): void {
@@ -100,19 +121,38 @@ function onEntry(e: LogEntry): void {
       bubble("user", text, src === "voice" ? "spoken" : src === "typed" ? "typed" : "api");
       break;
     }
-    case "assistant_text":
-      bubble("assistant", String(e.data["text"] ?? ""));
-      break;
-    case "task_end": {
-      const outcome = String(e.data["outcome"] ?? e.data["status"] ?? "");
-      if (outcome) actionLine(`task ${String(e.data["task_id"] ?? e.task_id ?? "")} ${outcome}`, "dim");
+    case "turn_end": {
+      // Every turn logs one; only the ones that said something are shown.
+      const text = String(e.data["text"] ?? "");
+      if (text.trim()) bubble("assistant", text);
       break;
     }
+    case "task_end": {
+      const outcome = String(e.data["outcome"] ?? "");
+      const reason = e.data["reason"] ? ` (${String(e.data["reason"])})` : "";
+      if (outcome) actionLine(`task ${e.task_id ?? ""} ${outcome}${reason}`, outcome === "pass" ? "dim" : "err");
+      break;
+    }
+    case "confirm_wait":
+      renderPending({
+        id: Number(e.data["id"]),
+        kind: String(e.data["kind"] ?? ""),
+        summary: String(e.data["summary"] ?? ""),
+      });
+      break;
+    case "confirm_answer":
+      renderPending(null);
+      break;
+    case "resumed":
+      renderStatus(false);
+      actionLine(`resumed (${String(e.data["source"] ?? "")})`, "dim");
+      break;
     case "task_rejected":
       actionLine(`task refused: ${String(e.data["error"] ?? "")}`, "err");
       break;
     case "halt":
       renderStatus(true);
+      renderPending(null);
       actionLine(`HALT — ${String(e.data["reason"] ?? "")}`, "halt");
       break;
     case "mode_changed": {
@@ -178,20 +218,61 @@ async function refreshState(): Promise<void> {
     }
     if (s.monitors) monitors = s.monitors;
     renderStatus(s.halted);
+    if (s.pending !== undefined) renderPending(s.pending ?? null);
   } catch {
     setConnected(false);
   }
 }
 
 function connectEvents(): void {
+  const gen = ++eventsGen;
   eventsHandle?.close();
   eventsHandle = openEvents(
     (e) => {
       setConnected(true);
       onEntry(e);
     },
-    () => setConnected(false),
+    () => {
+      if (gen !== eventsGen) return; // replaced on purpose
+      setConnected(false);
+      // The stream dropped (app restart, sleep): keep trying every 2 s,
+      // and resync the state the missed lines would have carried.
+      if (reconnectTimer === null) {
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          void refreshState().then(connectEvents);
+        }, 2000);
+      }
+    },
   );
+}
+
+async function answerPending(yes: boolean): Promise<void> {
+  if (!pending) {
+    actionLine("nothing is waiting for a yes", "err");
+    return;
+  }
+  try {
+    const r = await postConfirm(yes, pending.id);
+    if (!r.ok) actionLine(`answer refused: ${r.error ?? ""}`, "err");
+  } catch (e) {
+    actionLine(`answer failed: ${String(e)}`, "err");
+  }
+}
+
+async function haltOrResume(): Promise<void> {
+  try {
+    if (halted) {
+      const r = await postResume();
+      if (!r.ok) actionLine(`resume refused: ${r.error ?? ""}`, "err");
+      else renderStatus(Boolean(r.halted));
+    } else {
+      const r = await postHalt();
+      renderStatus(r.halted);
+    }
+  } catch (e) {
+    actionLine(`${halted ? "resume" : "halt"} failed: ${String(e)}`, "err");
+  }
 }
 
 async function applyMode(body: Record<string, unknown>): Promise<void> {
@@ -208,13 +289,30 @@ async function applyMode(body: Record<string, unknown>): Promise<void> {
   }
 }
 
+/**
+ * Typed words that are commands, not tasks: "stop" halts (typing it as a
+ * task used to queue it behind the very thing it should stop), "resume"
+ * ends a halt, and "yes"/"no" answer the action waiting in Confirm mode.
+ */
 async function send(): Promise<void> {
   const text = input.value.trim();
-  if (!text) return;
+  if (!text) {
+    if (pending) void answerPending(true); // Enter in chat = yes (T3.5)
+    return;
+  }
   input.value = "";
+  const word = text.toLowerCase().replace(/[.!]+$/, "");
+  if (word === "stop" || word === "halt") return haltNow();
+  if (word === "resume") {
+    if (halted) return haltOrResume();
+    actionLine("not halted", "dim");
+    return;
+  }
+  if (pending && (word === "yes" || word === "y")) return answerPending(true);
+  if (pending && (word === "no" || word === "n")) return answerPending(false);
   try {
     const r = await postTask(text);
-    if (!r.ok && r.error) actionLine(`task failed: ${r.error}`, "err");
+    if (!r.ok) actionLine(`task refused: ${r.error ?? ""}`, "err");
     // The user bubble arrives via the SSE user_turn line — one render path.
   } catch (e) {
     actionLine(`send failed: ${String(e)}`, "err");
@@ -227,16 +325,17 @@ actAuto.addEventListener("click", () => void applyMode({ act: "auto" }));
 actConfirm.addEventListener("click", () => void applyMode({ act: "confirm" }));
 backendSelect.addEventListener("change", () => void applyMode({ backend: backendSelect.value }));
 hardStep.addEventListener("change", () => void applyMode({ hard_step_claude: hardStep.checked }));
-haltBtn.addEventListener("click", () => {
-  void (async () => {
-    try {
-      const r = await postHalt();
-      renderStatus(r.halted);
-    } catch (e) {
-      actionLine(`halt failed: ${String(e)}`, "err");
-    }
-  })();
-});
+async function haltNow(): Promise<void> {
+  try {
+    renderStatus((await postHalt()).halted);
+  } catch (e) {
+    actionLine(`halt failed: ${String(e)}`, "err");
+  }
+}
+
+haltBtn.addEventListener("click", () => void haltOrResume());
+confirmYes.addEventListener("click", () => void answerPending(true));
+confirmNo.addEventListener("click", () => void answerPending(false));
 sendBtn.addEventListener("click", () => void send());
 input.addEventListener("keydown", (ev: KeyboardEvent) => {
   if (ev.key === "Enter" && !ev.shiftKey) {
@@ -247,7 +346,10 @@ input.addEventListener("keydown", (ev: KeyboardEvent) => {
 
 // -- boot ---------------------------------------------------------------------
 
-bubble("system", "LiteHands — typed and spoken turns land here; the action log tails lh-log.");
+bubble(
+  "system",
+  "LiteHands — typed and spoken turns land here; the action log tails lh-log. Type stop to halt, resume to go on, yes or no to answer a waiting action.",
+);
 void (async () => {
   await refreshState();
   connectEvents();

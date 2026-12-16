@@ -14,6 +14,14 @@ export interface Modes {
   hard_step_claude: boolean;
 }
 
+/** An action waiting for a yes (Confirm mode). */
+export interface Pending {
+  id: number;
+  kind: string;
+  summary: string;
+  at?: { x: number; y: number } | null;
+}
+
 export interface State {
   ok: boolean;
   halted: boolean;
@@ -21,6 +29,7 @@ export interface State {
   log_path: string;
   modes?: Modes;
   monitors?: number[];
+  pending?: Pending | null;
 }
 
 export interface LogEntry {
@@ -61,6 +70,15 @@ async function json<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** The JSON body even on a 4xx: refusals (409) carry the reason in it. */
+async function answer<T>(res: Response): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new Error(`HTTP ${res.status}`);
+  }
+}
+
 export async function getState(): Promise<State> {
   const r = await fetch(`${API}/state`, { headers: headers() });
   return json<State>(r);
@@ -72,7 +90,21 @@ export async function postTask(transcript: string): Promise<{ ok: boolean; task_
     headers: { ...headers(), "Content-Type": "application/json" },
     body: JSON.stringify({ transcript }),
   });
-  return json(r);
+  return answer(r);
+}
+
+export async function postResume(): Promise<{ ok: boolean; halted?: boolean; error?: string }> {
+  const r = await fetch(`${API}/resume`, { method: "POST", headers: headers() });
+  return answer(r);
+}
+
+export async function postConfirm(yes: boolean, id?: number): Promise<{ ok: boolean; error?: string }> {
+  const r = await fetch(`${API}/confirm`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify(id === undefined ? { yes } : { yes, id }),
+  });
+  return answer(r);
 }
 
 export async function postHalt(): Promise<{ ok: boolean; halted: boolean }> {
@@ -97,9 +129,8 @@ export async function fetchFrame(monitor: number): Promise<Blob> {
 
 /**
  * Live SSE tail of lh-log lines. Fetch-based (see above); calls `onEntry`
- * per parsed `data:` line. Returns a close handle; the reader retries once
- * after a drop only if the caller restarts it (main.ts polls /state and
- * reopens on recovery).
+ * per parsed `data:` line and `onDown` once when the stream ends. Returns a
+ * close handle; reconnecting is the caller's (main.ts retries every 2 s).
  */
 export function openEvents(
   onEntry: (entry: LogEntry) => void,
