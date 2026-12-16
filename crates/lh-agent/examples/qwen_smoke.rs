@@ -63,7 +63,7 @@ fn run(base: &str, png: Vec<u8>, dir: &std::path::Path) -> Result<(), String> {
     let outcome = agent.run_task(TaskInput {
         task_id: "qwen-smoke".into(),
         transcript: "Why is this erroring? Point at what is wrong, then answer in one or two sentences.".into(),
-        shots: vec![Shot { monitor, w: 1280, h: 800, png }],
+        shots: vec![Shot { monitor, w: 1280, h: 800, jpeg: to_jpeg(&png)? }],
         system: None,
     })?;
     let secs = started.elapsed().as_secs_f64();
@@ -95,4 +95,12 @@ fn run(base: &str, png: Vec<u8>, dir: &std::path::Path) -> Result<(), String> {
     // mark: ring centre, arrow tip, box centre) against 440,300 400x200.
     println!("apps/urls the model asked for (recorded, not opened): {:?}", launcher.targets.lock().unwrap());
     Ok(())
+}
+
+/// The agent sends JPEG (Sentinel 3f500b60); the fixture is a PNG.
+fn to_jpeg(png: &[u8]) -> Result<Vec<u8>, String> {
+    let rgb = image::load_from_memory(png).map_err(|e| format!("fixture: {e}"))?.to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&rgb).map_err(|e| e.to_string())?;
+    Ok(out)
 }

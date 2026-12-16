@@ -24,3 +24,14 @@ unused_workspace_dependencies = "allow"
 # paths (public-repo rule, master.md "Rules every builder follows").
 [workspace.dependencies]
 litetui-backends = { path = "../.scratch/T1466-ws0/rust/litetui-backends" }
+# Screenshots are resized and encoded every round. Unoptimized that took
+# 3.35-4.08 s a round (debug) against 0.24-0.25 s (release), measured
+# 2026-12-16 on this box's three monitors. Dependencies, and lh-perceive
+# (where image's generic resize is instantiated), are optimized in dev
+# builds too, so even a debug binary is not slow there. Timed runs still
+# use --release (README).
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.lh-perceive]
+opt-level = 3

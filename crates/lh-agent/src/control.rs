@@ -55,10 +55,10 @@ pub type ModeSetter =
     Arc<dyn Fn(serde_json::Value) -> Result<ModeSnapshot, String> + Send + Sync>;
 
 /// Live per-monitor frames for the "what it sees" thumbnails (T5.3).
-/// Injected by the app; PNG bytes (the same bytes task input encodes).
+/// Injected by the app; JPEG bytes (the same bytes task input encodes).
 pub trait FrameProvider: Send + Sync {
     fn monitor_ids(&self) -> Vec<u32>;
-    fn latest_png(&self, monitor: u32) -> Option<Vec<u8>>;
+    fn latest_jpeg(&self, monitor: u32) -> Option<Vec<u8>>;
 }
 
 /// Answers the action waiting for a yes: (id it must be, yes?) → what was
@@ -549,8 +549,8 @@ fn route_frame(stream: &mut TcpStream, state: &ServerState, id_str: &str) -> Res
     let Ok(id) = id_str.parse::<u32>() else {
         return respond(stream, 400, &json!({ "error": "frame id is not a number" }));
     };
-    match provider.latest_png(id) {
-        Some(png) => respond_bytes(stream, 200, "OK", "image/png", &png),
+    match provider.latest_jpeg(id) {
+        Some(jpeg) => respond_bytes(stream, 200, "OK", "image/jpeg", &jpeg),
         None => respond(stream, 404, &json!({ "error": format!("no frame for monitor {id}") })),
     }
 }
@@ -760,7 +760,7 @@ mod tests {
             fn monitor_ids(&self) -> Vec<u32> {
                 vec![7]
             }
-            fn latest_png(&self, m: u32) -> Option<Vec<u8>> {
+            fn latest_jpeg(&self, m: u32) -> Option<Vec<u8>> {
                 // ASCII on purpose: the test reader is lossy text.
                 (m == 7).then(|| b"LHFAKE".to_vec())
             }

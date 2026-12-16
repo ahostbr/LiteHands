@@ -49,7 +49,9 @@ pub struct Shot {
     /// Image size in pixels (downscaled from the monitor).
     pub w: u32,
     pub h: u32,
-    pub png: Vec<u8>,
+    /// JPEG bytes (PNG cost 3.4 s a round in the debug build, 0.25 s in
+    /// release, measured 2026-12-16; JPEG is smaller to send as well).
+    pub jpeg: Vec<u8>,
 }
 
 impl Shot {
@@ -112,8 +114,68 @@ const HALT_POLL: Duration = Duration::from_millis(20);
 /// Rounds of tool calls one task may take before it is stopped.
 pub const MAX_ROUNDS: usize = 40;
 /// Pause after a round of tools before the new screenshots, so the screen
-/// has reacted.
+/// has reacted. Skipped when no tool of the round can change the screen.
 const SETTLE: Duration = Duration::from_millis(400);
+
+/// Whether a tool call can change what is on screen (so the next screenshot
+/// should wait [`SETTLE`]). Reading and writing files cannot; a shell command
+/// can only when it starts something.
+fn changes_screen(call: &ToolCall) -> bool {
+    match call.name.as_str() {
+        "read_file" | "write_file" => false,
+        "run_command" => {
+            let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+            let cmd = args["command"].as_str().unwrap_or("").to_lowercase();
+            ["start-process", "saps ", "start ", "invoke-item", "ii ", "explorer", ".exe", "notepad", "chrome"]
+                .iter()
+                .any(|w| cmd.contains(w))
+        }
+        _ => true,
+    }
+}
+
+/// FNV-1a 64 over an image's bytes: same pixels, same JPEG, same hash.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// The screenshots in the history: where each sits and what it showed, so a
+/// monitor that did not change is not sent again (its last image stays) and
+/// one that did has its older image replaced by a note.
+#[derive(Default)]
+struct SentScreens {
+    /// (message index, part index, monitor id, image hash)
+    at: Vec<(usize, usize, u32, u64)>,
+}
+
+impl SentScreens {
+    /// The parts for `shots`, to go in the message that will sit at
+    /// `message` in `messages`. Unchanged monitors become one line of text.
+    fn parts(&mut self, messages: &mut [Message], message: usize, first_part: usize, shots: &[Shot]) -> Vec<ContentPart> {
+        let mut parts = Vec::new();
+        for shot in shots {
+            let hash = fnv1a(&shot.jpeg);
+            let id = shot.monitor.id;
+            if self.at.iter().any(|&(_, _, m, h)| m == id && h == hash) {
+                parts.push(ContentPart::Text {
+                    text: format!("Monitor {id}: unchanged since your last screenshot of it (still above)."),
+                });
+                continue;
+            }
+            for &(mi, pi, m, _) in self.at.iter().filter(|&&(_, _, m, _)| m == id) {
+                if let Some(part) = messages.get_mut(mi).and_then(|msg| msg.content.get_mut(pi)) {
+                    *part = ContentPart::Text { text: format!("[older screenshot of monitor {m} removed]") };
+                }
+            }
+            self.at.retain(|&(_, _, m, _)| m != id);
+            let [describe, image] = shot_parts(shot);
+            parts.push(describe);
+            self.at.push((message, first_part + parts.len(), id, hash));
+            parts.push(image);
+        }
+        parts
+    }
+}
 
 const DEFAULT_SYSTEM: &str = "You are LiteHands, a local computer-use agent on Windows. \
 You see each monitor as a screenshot; the text before each screenshot names the monitor. \
@@ -239,7 +301,8 @@ impl AgentLoop {
 
         let system = input.system.as_deref().unwrap_or(DEFAULT_SYSTEM);
         let mut messages = vec![Message::system(system)];
-        let mut parts = screen_parts(&input.shots);
+        let mut sent = SentScreens::default();
+        let mut parts = sent.parts(&mut messages, 1, 0, &input.shots);
         parts.push(ContentPart::Text { text: input.transcript.clone() });
         messages.push(Message::user_parts(parts));
         let mut screens: Vec<Screen> = input.shots.iter().map(Shot::screen).collect();
@@ -280,7 +343,37 @@ impl AgentLoop {
                 tools: specs.clone(),
                 ..Default::default()
             };
-            let (events, halted) = self.drain_turn(backend, req, turn_id);
+            // A tool call runs as soon as its arguments have streamed whole,
+            // not when the turn ends (Skydive acts while still reasoning;
+            // Sentinel 3f500b60 item 4). Calls run in index order.
+            let mut early_calls: BTreeMap<usize, (Option<String>, Option<String>, String)> = BTreeMap::new();
+            let mut early: Vec<(ToolCall, String)> = Vec::new();
+            let mut run_whole = |ev: &Event| {
+                let Event::ToolCall(d) = ev else { return };
+                let entry = early_calls.entry(d.index).or_insert((None, None, String::new()));
+                if let Some(id) = &d.call_id {
+                    entry.0 = Some(id.clone());
+                }
+                if let Some(name) = &d.name {
+                    entry.1 = Some(name.clone());
+                }
+                entry.2.push_str(&d.arguments_delta);
+                while let Some((_, (id, Some(name), args))) = early_calls.iter().nth(early.len()) {
+                    if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(args).is_err()
+                        || self.safety.is_halted()
+                    {
+                        break;
+                    }
+                    let call = ToolCall {
+                        id: id.clone().unwrap_or_else(|| format!("call-{}", uuid::Uuid::now_v7())),
+                        name: name.clone(),
+                        arguments: args.clone(),
+                    };
+                    let result = self.execute(task_id, &screens, &call);
+                    early.push((call, result));
+                }
+            };
+            let (events, halted) = self.drain_turn(backend, req, turn_id, &mut run_whole);
             if halted {
                 return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
             }
@@ -326,55 +419,62 @@ impl AgentLoop {
                 }),
             );
 
+            // Tools already run while streaming make this a tool round
+            // whatever the stop reason says: their input has happened.
+            let tool_round = stop_reason == StopReason::ToolUse || !early.is_empty();
             match stop_reason {
-                StopReason::EndTurn => {
-                    return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Completed { text }));
-                }
-                StopReason::ToolUse => {
+                _ if tool_round => {
                     if calls.is_empty() {
                         let reason = "ToolUse stop but the model sent no tool calls".to_string();
                         return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Failed { reason }));
                     }
-                    let tool_calls: Vec<ToolCall> = calls
-                        .into_values()
-                        .map(|(id, name, args)| ToolCall {
-                            id: id.unwrap_or_else(|| format!("call-{}", uuid::Uuid::now_v7())),
-                            name: name.unwrap_or_else(|| "unknown".to_string()),
-                            arguments: args,
-                        })
-                        .collect();
+                    let ran = early.len();
+                    let mut results: Vec<String> = Vec::new();
+                    let mut tool_calls: Vec<ToolCall> = Vec::new();
+                    for (call, result) in early {
+                        tool_calls.push(call);
+                        results.push(result);
+                    }
+                    tool_calls.extend(calls.into_values().skip(ran).map(|(id, name, args)| ToolCall {
+                        id: id.unwrap_or_else(|| format!("call-{}", uuid::Uuid::now_v7())),
+                        name: name.unwrap_or_else(|| "unknown".to_string()),
+                        arguments: args,
+                    }));
                     messages.push(Message {
                         role: Role::Assistant,
                         content: if text.is_empty() { vec![] } else { vec![ContentPart::Text { text: text.clone() }] },
                         tool_calls: tool_calls.clone(),
                         tool_call_id: None,
                     });
-                    for call in &tool_calls {
-                        if self.safety.is_halted() {
-                            return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
-                        }
-                        let result = toolset::execute_tool(&self.runner, &self.tools, &screens, call);
-                        let failed = result.starts_with("error:");
-                        let _ = self.log.emit_task(
-                            task_id,
-                            Stage::Model,
-                            "tool_call",
-                            json!({ "name": call.name, "failed": failed }),
-                        );
+                    for (i, call) in tool_calls.iter().enumerate() {
+                        let result = match results.get(i) {
+                            Some(r) => r.clone(),
+                            None => {
+                                if self.safety.is_halted() {
+                                    return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
+                                }
+                                self.execute(task_id, &screens, call)
+                            }
+                        };
                         messages.push(Message::tool_result(&call.id, result));
                     }
                     rounds += 1;
-                    if let Some(fresh) = self.fresh_screens(task_id) {
+                    let settle = tool_calls.iter().any(changes_screen);
+                    if let Some(fresh) = self.fresh_screens(task_id, settle) {
                         if !fresh.is_empty() {
-                            strip_images(&mut messages);
                             let mut parts = vec![ContentPart::Text {
                                 text: "The screens after your last tools:".to_string(),
                             }];
-                            parts.extend(screen_parts(&fresh));
+                            let at = messages.len();
+                            let shots = sent.parts(&mut messages, at, 1, &fresh);
+                            parts.extend(shots);
                             messages.push(Message::user_parts(parts));
                             screens = fresh.iter().map(Shot::screen).collect();
                         }
                     }
+                }
+                StopReason::EndTurn => {
+                    return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Completed { text }));
                 }
                 other => {
                     let reason = format!("turn ended with stop reason {other:?}");
@@ -384,11 +484,19 @@ impl AgentLoop {
         }
     }
 
-    /// New screenshots after a round, once the screen has settled. `None`
-    /// when there is no capture or a halt came first.
-    fn fresh_screens(&self, task_id: &str) -> Option<Vec<Shot>> {
+    /// Run one tool call and log it.
+    fn execute(&self, task_id: &str, screens: &[Screen], call: &ToolCall) -> String {
+        let result = toolset::execute_tool(&self.runner, &self.tools, screens, call);
+        let failed = result.starts_with("error:");
+        let _ = self.log.emit_task(task_id, Stage::Model, "tool_call", json!({ "name": call.name, "failed": failed }));
+        result
+    }
+
+    /// New screenshots after a round, once the screen has settled (when
+    /// `settle`). `None` when there is no capture or a halt came first.
+    fn fresh_screens(&self, task_id: &str, settle: bool) -> Option<Vec<Shot>> {
         let screens = self.screens.as_ref()?;
-        let deadline = std::time::Instant::now() + SETTLE;
+        let deadline = std::time::Instant::now() + if settle { SETTLE } else { Duration::ZERO };
         while std::time::Instant::now() < deadline {
             if self.safety.is_halted() {
                 return None;
@@ -411,8 +519,15 @@ impl AgentLoop {
         }
     }
 
-    /// Collect one turn's events; the flag is true when a halt cut it short.
-    fn drain_turn(&self, backend: &Arc<dyn Backend>, req: ChatRequest, turn_id: TurnId) -> (Vec<Event>, bool) {
+    /// Collect one turn's events, handing each to `on_event` as it arrives;
+    /// the flag is true when a halt cut it short.
+    fn drain_turn(
+        &self,
+        backend: &Arc<dyn Backend>,
+        req: ChatRequest,
+        turn_id: TurnId,
+        on_event: &mut dyn FnMut(&Event),
+    ) -> (Vec<Event>, bool) {
         self.runtime.block_on(async {
             let mut stream = backend.stream_chat(req);
             let mut events = Vec::new();
@@ -429,6 +544,7 @@ impl AgentLoop {
                     Ok(None) => break,
                     Ok(Some(ev)) => {
                         let terminal = matches!(ev, Event::TurnEnd { .. } | Event::Error { .. });
+                        on_event(&ev);
                         events.push(ev);
                         if terminal {
                             break;
@@ -462,36 +578,16 @@ impl AgentLoop {
     }
 }
 
-/// The text naming each monitor, then its screenshot.
-fn screen_parts(shots: &[Shot]) -> Vec<ContentPart> {
-    shots
-        .iter()
-        .flat_map(|shot| {
-            [
-                ContentPart::Text { text: layout::describe(&shot.monitor, shot.w, shot.h) },
-                ContentPart::ImageUrl {
-                    image_url: ImageUrl {
-                        url: format!(
-                            "data:image/png;base64,{}",
-                            base64::engine::general_purpose::STANDARD.encode(&shot.png)
-                        ),
-                    },
-                },
-            ]
-        })
-        .collect()
-}
-
-/// Replace every image already in the history with a short note: only the
-/// newest screenshots stay.
-fn strip_images(messages: &mut [Message]) {
-    for message in messages.iter_mut() {
-        for part in message.content.iter_mut() {
-            if matches!(part, ContentPart::ImageUrl { .. }) {
-                *part = ContentPart::Text { text: "[older screenshot removed]".to_string() };
-            }
-        }
-    }
+/// The text naming a monitor, then its screenshot.
+fn shot_parts(shot: &Shot) -> [ContentPart; 2] {
+    [
+        ContentPart::Text { text: layout::describe(&shot.monitor, shot.w, shot.h) },
+        ContentPart::ImageUrl {
+            image_url: ImageUrl {
+                url: format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&shot.jpeg)),
+            },
+        },
+    ]
 }
 
 /// The id of the model a one-model server has loaded: the first entry of
@@ -522,26 +618,64 @@ mod tests {
 
     fn shot(id: u32, w: u32, h: u32) -> Shot {
         let monitor = Monitor { id, left: 0, top: 0, width: w * 2, height: h * 2, primary: id == 0, scale: 1.0 };
-        Shot { monitor, w, h, png: vec![0x89, b'P', b'N', b'G'] }
+        Shot { monitor, w, h, jpeg: vec![0xFF, 0xD8, id as u8] }
+    }
+
+    fn images(messages: &[Message]) -> usize {
+        messages.iter().flat_map(|m| &m.content).filter(|p| matches!(p, ContentPart::ImageUrl { .. })).count()
     }
 
     #[test]
     fn each_screenshot_follows_the_text_that_names_its_monitor() {
-        let parts = screen_parts(&[shot(0, 100, 50), shot(1, 80, 40)]);
+        let mut messages = vec![Message::system("s")];
+        let parts = SentScreens::default().parts(&mut messages, 1, 0, &[shot(0, 100, 50), shot(1, 80, 40)]);
         assert_eq!(parts.len(), 4);
         let ContentPart::Text { text } = &parts[0] else { panic!("text first") };
         assert!(text.contains("monitor 0") && text.contains("100x50"), "{text}");
-        assert!(matches!(&parts[1], ContentPart::ImageUrl { image_url } if image_url.url.starts_with("data:image/png;base64,")));
+        assert!(matches!(&parts[1], ContentPart::ImageUrl { image_url } if image_url.url.starts_with("data:image/jpeg;base64,")));
         let ContentPart::Text { text } = &parts[2] else { panic!("text before the second image") };
         assert!(text.contains("monitor 1"), "{text}");
     }
 
+    /// Sentinel 3f500b60 item 3: only monitors whose picture changed are sent
+    /// again; an unchanged one keeps its last image in the history.
     #[test]
-    fn strip_images_keeps_the_text() {
-        let mut messages = vec![Message::user_parts(screen_parts(&[shot(0, 10, 10)]))];
-        strip_images(&mut messages);
-        assert!(messages[0].content.iter().all(|p| matches!(p, ContentPart::Text { .. })));
-        assert_eq!(messages[0].content.len(), 2);
+    fn only_changed_monitors_are_sent_again() {
+        let mut sent = SentScreens::default();
+        let mut messages = vec![Message::system("s")];
+        let first = sent.parts(&mut messages, 1, 0, &[shot(0, 10, 10), shot(1, 10, 10)]);
+        messages.push(Message::user_parts(first));
+        assert_eq!(images(&messages), 2);
+
+        // Monitor 1 changed, monitor 0 did not.
+        let mut changed = shot(1, 10, 10);
+        changed.jpeg.push(7);
+        let at = messages.len();
+        let mut next = vec![ContentPart::Text { text: "after".into() }];
+        next.extend(sent.parts(&mut messages, at, 1, &[shot(0, 10, 10), changed]));
+        messages.push(Message::user_parts(next));
+        assert_eq!(images(&messages), 2, "monitor 0's old image stays, monitor 1's is replaced");
+        assert_eq!(images(&messages[2..]), 1, "only monitor 1 is sent again");
+        let notes: Vec<&String> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|p| match p {
+                ContentPart::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(notes.iter().any(|t| t.contains("Monitor 0: unchanged")), "{notes:?}");
+        assert!(notes.iter().any(|t| t.contains("older screenshot of monitor 1 removed")), "{notes:?}");
+    }
+
+    #[test]
+    fn settle_only_after_tools_that_can_change_the_screen() {
+        let call = |name: &str, args: &str| ToolCall { id: "c".into(), name: name.into(), arguments: args.into() };
+        assert!(!changes_screen(&call("read_file", r#"{"path":"x"}"#)));
+        assert!(!changes_screen(&call("run_command", r#"{"command":"Get-ChildItem C:\\x | Format-Table"}"#)));
+        assert!(changes_screen(&call("run_command", r#"{"command":"Start-Process chrome.exe '--new-window'"}"#)));
+        assert!(changes_screen(&call("run_command", r#"{"command":"explorer.exe C:\\x"}"#)));
+        assert!(changes_screen(&call("click", r#"{"monitor":0,"x":1,"y":1}"#)));
     }
 
     /// A one-shot HTTP server on a free port answering with `body`.

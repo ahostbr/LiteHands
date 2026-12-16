@@ -35,10 +35,10 @@ merged), see the root `Cargo.toml`.
 ## Running
 
 ```
-cargo build -p litehands-app
-target\debug\litehands-app.exe              # window + tray (dark theme)
-target\debug\litehands-app.exe --hosted     # tray only; LiteSuite hosts the UI
-target\debug\litehands-app.exe --headless   # control API only
+cargo build --release -p litehands-app
+target\release\litehands-app.exe              # window + tray (dark theme)
+target\release\litehands-app.exe --hosted     # tray only; LiteSuite hosts the UI
+target\release\litehands-app.exe --headless   # control API only
 ```
 
 Settings live in `%LOCALAPPDATA%\LiteHands\settings.json`. With the default
@@ -86,9 +86,9 @@ kept for the next action.
 ## The harness (Phase 3)
 
 ```
-cargo build -p litehands-app -p harness
-target\debug\harness.exe run --suite v1 --app target\debug\litehands-app.exe --repeat 3
-target\debug\harness.exe run --suite v1 --app target\debug\litehands-app.exe --break panic
+cargo build --release -p litehands-app -p harness
+target\release\harness.exe run --suite v1 --repeat 3       # --app defaults to target\release\litehands-app.exe
+target\release\harness.exe run --suite v1 --break panic
 ```
 
 The runner starts the app from `--root` as `--headless --script <task.toml>`.

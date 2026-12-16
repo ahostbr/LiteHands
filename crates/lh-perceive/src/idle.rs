@@ -77,8 +77,35 @@ impl IdleTracker {
     }
 }
 
+/// JPEG quality for what the model is sent: small text stays readable.
+pub const JPEG_QUALITY: u8 = 85;
+
+/// Downscale to long side [`LONG_SIDE`] and encode JPEG: `(w, h, bytes)`.
+/// The agent's screenshots use this; JPEG is a fraction of PNG's size and
+/// faster to encode (Sentinel 3f500b60, 2026-12-16).
+pub fn downscale_jpeg(monitor: &Monitor, rgba: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let small = downscale(monitor, rgba)?;
+    let (w, h) = small.dimensions();
+    let rgb = image::DynamicImage::ImageRgba8(small).to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|e| format!("jpeg encode: {e}"))?;
+    Ok((w, h, out))
+}
+
 /// Downscale to long side [`LONG_SIDE`] (never upscale) and encode PNG.
 pub fn downscale_png(monitor: &Monitor, rgba: &[u8]) -> Result<IdleFrame, String> {
+    let small = downscale(monitor, rgba)?;
+    let (w, h) = small.dimensions();
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(small)
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("png encode: {e}"))?;
+    Ok(IdleFrame { monitor: monitor.id, w, h, png })
+}
+
+fn downscale(monitor: &Monitor, rgba: &[u8]) -> Result<image::RgbaImage, String> {
     use image::imageops::{FilterType, resize};
     let img = image::RgbaImage::from_raw(monitor.width, monitor.height, rgba.to_vec())
         .ok_or_else(|| format!("image dims overflow monitor {}x{}", monitor.width, monitor.height))?;
@@ -92,12 +119,10 @@ pub fn downscale_png(monitor: &Monitor, rgba: &[u8]) -> Result<IdleFrame, String
     } else {
         (img.width(), img.height())
     };
-    let small = resize(&img, w, h, FilterType::Triangle);
-    let mut png = Vec::new();
-    image::DynamicImage::ImageRgba8(small)
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| format!("png encode: {e}"))?;
-    Ok(IdleFrame { monitor: monitor.id, w, h, png })
+    if (w, h) == (img.width(), img.height()) {
+        return Ok(img);
+    }
+    Ok(resize(&img, w, h, FilterType::Triangle))
 }
 
 /// FNV-1a 64: change detection does not need cryptographic strength, and a
@@ -167,6 +192,17 @@ mod tests {
         let small = Monitor { id: 3, left: 0, top: 0, width: 640, height: 360, primary: false, scale: 1.0 };
         let f2 = t.observe(&small, &synthetic(640, 360, 4), 0).unwrap().unwrap();
         assert_eq!((f2.w, f2.h), (640, 360));
+    }
+
+    #[test]
+    fn jpeg_is_downscaled_and_is_a_jpeg() {
+        let m = mon_wide(); // 1600x900 -> 1280x720
+        let (w, h, jpeg) = downscale_jpeg(&m, &synthetic(1600, 900, 3)).unwrap();
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8], "JPEG SOI marker");
+        let png = downscale_png(&m, &synthetic(1600, 900, 3)).unwrap();
+        assert_eq!((png.w, png.h), (w, h), "both paths downscale alike");
+        assert!(downscale_jpeg(&m, &[0u8; 16]).is_err(), "a short buffer is refused");
     }
 
     #[test]

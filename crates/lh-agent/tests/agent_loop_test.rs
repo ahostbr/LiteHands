@@ -110,7 +110,7 @@ impl InputBackend for HaltAfterClick {
 /// A 100x100 monitor sent at full size: image pixels are desktop pixels.
 fn identity_shot() -> Shot {
     let monitor = Monitor { id: 0, left: 0, top: 0, width: 100, height: 100, primary: true, scale: 1.0 };
-    Shot { monitor, w: 100, h: 100, png: b"PNG0".to_vec() }
+    Shot { monitor, w: 100, h: 100, jpeg: b"JPG0".to_vec() }
 }
 
 fn tool_call(index: usize, id: &str, name: &str, args_json: &str) -> Event {
@@ -247,6 +247,43 @@ fn tool_call_is_executed_and_result_fed_back() {
     assert!(text.contains("task_end"), "task_end logged");
     assert!(text.contains("\"outcome\":\"pass\""), "outcome in the schema's words: {text}");
     assert!(text.contains("\"turn_end\"") && text.contains("\"text\":\"done\""), "the answer is on turn_end: {text}");
+    h.cleanup();
+}
+
+/// Sentinel 3f500b60 item 4: a tool call runs as soon as its arguments have
+/// streamed whole, before the turn's end arrives.
+#[test]
+fn a_whole_tool_call_runs_before_the_turn_ends() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![
+                tool_call(0, "c1", "point", r#"{"monitor": 0, "#),
+                Event::ToolCall(ToolCallDelta { index: 0, call_id: None, name: None, arguments_delta: r#""x": 10, "y": 20}"#.into() }),
+                tool_call(1, "c2", "point", r#"{"monitor": 0, "x": 30, "y": 40}"#),
+                turn_end(StopReason::ToolUse),
+            ],
+            vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let h = harness("early", primary, Mode::Auto);
+    assert_eq!(h.loop_.run_task(h.input("point twice")).unwrap(), TaskOutcome::Completed { text: "done".into() });
+    assert_eq!(moves(&h.input_backend), vec![(10, 20), (30, 40)], "both ran once, in order");
+
+    let log = h.log_text();
+    let first_act = log.find("\"stage\":\"act\"").expect("an act line");
+    let first_end = log.find("\"turn_end\"").expect("a turn_end line");
+    assert!(first_act < first_end, "the first point ran before turn_end was logged");
+
+    // History is unchanged in shape: one assistant message with both calls,
+    // then both results with their ids.
+    let reqs = received.lock().unwrap();
+    let history = &reqs[1].messages;
+    let assistant = history.iter().find(|m| m.role == Role::Assistant).unwrap();
+    assert_eq!(assistant.tool_calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["c1", "c2"]);
+    let results: Vec<_> = history.iter().filter(|m| m.role == Role::Tool).map(|m| m.tool_call_id.clone().unwrap()).collect();
+    assert_eq!(results, vec!["c1", "c2"]);
     h.cleanup();
 }
 
@@ -424,9 +461,11 @@ fn each_round_brings_fresh_screens_and_points_follow_them() {
     let counter = captures.clone();
     // The fresh capture comes back at half size: image px x2 = desktop px.
     let screens: lh_agent::agent::Screens = Arc::new(move || {
-        *counter.lock().unwrap() += 1;
+        let mut n = counter.lock().unwrap();
+        *n += 1;
         let monitor = Monitor { id: 0, left: 0, top: 0, width: 100, height: 100, primary: true, scale: 1.0 };
-        Ok(vec![Shot { monitor, w: 50, h: 50, png: b"PNG1".to_vec() }])
+        // A different picture every round, so every round re-sends it.
+        Ok(vec![Shot { monitor, w: 50, h: 50, jpeg: format!("JPG{n}").into_bytes() }])
     });
     let h = harness_with("fresh", primary, Mode::Auto, |l| l.with_screens(screens));
     let outcome = h.loop_.run_task(h.input("point twice")).unwrap();

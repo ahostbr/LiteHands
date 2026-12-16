@@ -6,8 +6,9 @@
 //! ```
 //!
 //! `--suite` is a suite name under `<root>/harness/suite/` or a direct path
-//! to a directory of `*.toml` tasks. `--app` defaults to `litehands` on PATH
-//! (the real binary lands with WS5); tests point it at the stub.
+//! to a directory of `*.toml` tasks. `--app` defaults to the release build
+//! `<root>/target/release/litehands-app`, else `litehands` on PATH; tests
+//! point it at the stub. A debug build is named as such, with a warning.
 //!
 //! Exit codes: 3 usage/internal error; 1 if a `--break panic` assertion was
 //! violated, a window that was open before the run is gone at its end (the
@@ -42,7 +43,7 @@ fn real_main() -> Result<i32, String> {
     }
 
     let mut suite: Option<String> = None;
-    let mut app = "litehands".to_string();
+    let mut app: Option<String> = None;
     let mut root = env::current_dir().map_err(|e| e.to_string())?;
     let mut log_dir: Option<PathBuf> = None;
     let mut receipts: Option<PathBuf> = None;
@@ -67,7 +68,7 @@ fn real_main() -> Result<i32, String> {
                 continue;
             }
             "--suite" => suite = Some(value("--suite")?),
-            "--app" => app = value("--app")?,
+            "--app" => app = Some(value("--app")?),
             "--root" => root = PathBuf::from(value("--root")?),
             "--log-dir" => log_dir = Some(PathBuf::from(value("--log-dir")?)),
             "--receipts" => receipts = Some(PathBuf::from(value("--receipts")?)),
@@ -104,6 +105,15 @@ fn real_main() -> Result<i32, String> {
     };
     let receipts = receipts.unwrap_or_else(|| root.join("harness").join("receipts"));
     let baseline_default = root.join("harness").join("baseline.toml");
+    let app = app.unwrap_or_else(|| runner::default_app(&root));
+    let build = runner::app_build(&app);
+    println!("app: {app} ({build} build)");
+    if build == "debug" {
+        println!(
+            "  WARNING: a debug build; screenshots cost ~3 s more a round than in release \
+             (2026-12-16), so its timings say nothing about LiteHands' speed"
+        );
+    }
 
     let opts = Options {
         root,
@@ -203,6 +213,8 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
         "protected_windows": outcome.protected_count,
         "protected_list": outcome.protected_list,
         "protected_closed": outcome.protected_closed,
+        "app": opts.app,
+        "app_build": runner::app_build(&opts.app),
         "prior_leftovers": outcome.prior_leftovers,
         "swept": outcome.swept,
         "windows_left": outcome.windows_left,

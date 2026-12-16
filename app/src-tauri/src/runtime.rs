@@ -184,8 +184,8 @@ pub fn capture_shots() -> Result<Vec<Shot>, String> {
         .iter()
         .map(|m| {
             let rgba = lh_perceive::capture::capture_monitor(m)?;
-            let frame = lh_perceive::idle::downscale_png(m, &rgba)?;
-            Ok(Shot { monitor: *m, w: frame.w, h: frame.h, png: frame.png })
+            let (w, h, jpeg) = lh_perceive::idle::downscale_jpeg(m, &rgba)?;
+            Ok(Shot { monitor: *m, w, h, jpeg })
         })
         .collect()
 }
@@ -222,7 +222,7 @@ fn build_loop(
 // Frames ("what it sees")
 // ---------------------------------------------------------------------------
 
-/// Latest PNG per monitor, refreshed by the capture loop. The same bytes
+/// Latest JPEG per monitor, refreshed by the capture loop. The same bytes
 /// feed the thumbnails (`GET /frame/<id>`) and task input (perception
 /// parts), so what the user sees is what the model gets.
 pub struct FrameStore {
@@ -244,8 +244,8 @@ impl FrameStore {
     pub fn refresh_from_layout(&self, layout: &Layout) {
         for m in layout.monitors() {
             let shot = lh_perceive::capture::capture_monitor(m)
-                .and_then(|rgba| lh_perceive::idle::downscale_png(m, &rgba))
-                .map(|f| Shot { monitor: *m, w: f.w, h: f.h, png: f.png });
+                .and_then(|rgba| lh_perceive::idle::downscale_jpeg(m, &rgba))
+                .map(|(w, h, jpeg)| Shot { monitor: *m, w, h, jpeg });
             if let Ok(shot) = shot {
                 self.frames.lock().unwrap().insert(m.id, shot);
             }
@@ -265,8 +265,8 @@ impl FrameProvider for FrameStore {
     fn monitor_ids(&self) -> Vec<u32> {
         self.ids.lock().unwrap().clone()
     }
-    fn latest_png(&self, monitor: u32) -> Option<Vec<u8>> {
-        self.frames.lock().unwrap().get(&monitor).map(|s| s.png.clone())
+    fn latest_jpeg(&self, monitor: u32) -> Option<Vec<u8>> {
+        self.frames.lock().unwrap().get(&monitor).map(|s| s.jpeg.clone())
     }
 }
 
@@ -911,25 +911,25 @@ mod tests {
 
     fn fake_shot(id: u32, png: &[u8]) -> Shot {
         let monitor = lh_perceive::monitors::Monitor { id, left: 0, top: 0, width: 1920, height: 1080, primary: false, scale: 1.0 };
-        Shot { monitor, w: 1280, h: 720, png: png.to_vec() }
+        Shot { monitor, w: 1280, h: 720, jpeg: png.to_vec() }
     }
 
     #[test]
     fn frame_store_orders_by_monitor_and_serves_provider() {
         let store = FrameStore::new();
         assert!(store.shots().is_empty());
-        assert!(<FrameStore as FrameProvider>::latest_png(&store, 0).is_none());
+        assert!(<FrameStore as FrameProvider>::latest_jpeg(&store, 0).is_none());
         store.frames.lock().unwrap().insert(1, fake_shot(1, b"B"));
         store.frames.lock().unwrap().insert(0, fake_shot(0, b"A"));
         *store.ids.lock().unwrap() = vec![0, 1];
-        let pngs: Vec<Vec<u8>> = store.shots().into_iter().map(|s| s.png).collect();
+        let pngs: Vec<Vec<u8>> = store.shots().into_iter().map(|s| s.jpeg).collect();
         assert_eq!(pngs, vec![b"A".to_vec(), b"B".to_vec()]);
         assert_eq!(
             <FrameStore as FrameProvider>::monitor_ids(&store),
             vec![0, 1]
         );
         assert_eq!(
-            <FrameStore as FrameProvider>::latest_png(&store, 1),
+            <FrameStore as FrameProvider>::latest_jpeg(&store, 1),
             Some(b"B".to_vec())
         );
     }

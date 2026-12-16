@@ -117,6 +117,26 @@ pub struct RunOutcome {
     pub windows_left: Vec<String>,
 }
 
+/// The app a run uses when `--app` is not given: the release build in the
+/// workspace when there is one (timed runs are release runs, Sentinel
+/// 3f500b60), else `litehands` on PATH.
+pub fn default_app(root: &Path) -> String {
+    let exe = root.join("target").join("release").join(format!("litehands-app{}", std::env::consts::EXE_SUFFIX));
+    if exe.is_file() { exe.display().to_string() } else { "litehands".to_string() }
+}
+
+/// "debug", "release" or "unknown", from the app path's cargo profile folder.
+pub fn app_build(app: &str) -> &'static str {
+    let parts: Vec<String> = Path::new(app).components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    if parts.iter().any(|p| p == "debug") {
+        "debug"
+    } else if parts.iter().any(|p| p == "release") {
+        "release"
+    } else {
+        "unknown"
+    }
+}
+
 /// Run the whole suite. Returns the outcome; writing the receipt and exit
 /// codes are the caller's (main.rs) job.
 pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
@@ -772,6 +792,24 @@ touch = ["{sb}/a.txt", "{sb}/b.txt"]
         assert_eq!(prefs["download"]["prompt_for_download"], false);
         assert_eq!(prefs["signin"]["allowed"], false, "a throwaway profile never signs in");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-16: every desktop run so far used target\debug, which cost
+    /// ~3 s a round in screenshot encoding. The default is release, and a
+    /// debug app is named.
+    #[test]
+    fn the_default_app_is_the_release_build_and_debug_is_named() {
+        let root = std::env::temp_dir().join("lh-harness-app");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(default_app(&root), "litehands", "no release build: PATH");
+        let exe = root.join("target").join("release").join(format!("litehands-app{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(default_app(&root), exe.display().to_string());
+        assert_eq!(app_build(&exe.display().to_string()), "release");
+        assert_eq!(app_build("C:\\Projects\\LiteHands\\target\\debug\\litehands-app.exe"), "debug");
+        assert_eq!(app_build("litehands"), "unknown");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
