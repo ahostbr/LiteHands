@@ -133,6 +133,12 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             &["name"],
         ),
         spec("open_url", "Open a URL in the default browser.", json!({ "url": { "type": "string" } }), &["url"]),
+        spec(
+            "focus_window",
+            "Bring a window to the front and give it the keyboard focus, chosen by part of its title (any case). Use it when a window you opened is hidden behind others.",
+            json!({ "title": { "type": "string" } }),
+            &["title"],
+        ),
         spec("read_file", "Read a UTF-8 text file from disk.", json!({ "path": { "type": "string" } }), &["path"]),
         spec(
             "write_file",
@@ -332,6 +338,7 @@ fn execute_inner(
             gate("open_url", format!("open {url}"))?;
             tools.open_url(&url).map(ok)
         }
+        "focus_window" => runner.focus_window(&text(&args, "title")?).map(|t| format!("ok: {t:?} is in front")),
         "read_file" => tools.read_file(Path::new(&text(&args, "path")?)).map(cap),
         "write_file" => {
             let (path, content) = (text(&args, "path")?, text(&args, "content")?);

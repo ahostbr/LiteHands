@@ -17,7 +17,7 @@ use lh_log::{Log, Stage, events};
 use serde_json::{Value, json};
 
 use crate::{
-    guard::ProtectedWindows,
+    guard::{ProtectedWindows, WindowProbe},
     input::{Button, InputBackend, InputEvent, MouseEvent},
     safety::Safety,
 };
@@ -113,6 +113,8 @@ pub struct ActionRunner {
     surface: RwLock<Option<Arc<dyn Surface>>>,
     /// Harness runs only: windows open before the run, never to be touched.
     guard: RwLock<Option<Arc<ProtectedWindows>>>,
+    /// The live desktop for focus_window (a fake in tests).
+    desktop: RwLock<Option<Arc<dyn WindowProbe>>>,
 }
 
 impl ActionRunner {
@@ -133,7 +135,46 @@ impl ActionRunner {
             answered: Condvar::new(),
             surface: RwLock::new(None),
             guard: RwLock::new(None),
+            desktop: RwLock::new(default_desktop()),
         })
+    }
+
+    /// Replace the desktop focus_window talks to (tests pass a fake).
+    pub fn set_desktop(&self, desktop: Arc<dyn WindowProbe>) {
+        *self.desktop.write().unwrap() = Some(desktop);
+    }
+
+    /// Bring one of the run's windows to the front by part of its title.
+    /// Windows open before a guarded run are never chosen. Returns the title.
+    pub fn focus_window(&self, needle: &str) -> Result<String, String> {
+        let desk = self.desktop.read().unwrap().clone().ok_or("no desktop to focus windows on")?;
+        let all = desk.find(needle);
+        let guard = self.guard.read().unwrap().clone();
+        let allowed = |h: isize| guard.as_ref().is_none_or(|g| !g.is_protected(h));
+        let Some((hwnd, title)) = all.iter().find(|(h, _)| allowed(*h)).cloned() else {
+            if all.is_empty() {
+                return Err(format!("no open window has {needle:?} in its title"));
+            }
+            let e = format!(
+                "refused: every window with {needle:?} in its title was open before this run; open your own"
+            );
+            self.log_refusal(&e);
+            return Err(e);
+        };
+        self.approve("focus", format!("bring {title:?} to the front"), None)?;
+        self.safety.act(|| {
+            self.log_act(events::FOCUS, json!({ "hwnd": hwnd, "title": title }))?;
+            desk.bring_forward(hwnd)
+        })?;
+        Ok(title)
+    }
+
+    fn log_refusal(&self, reason: &str) {
+        let data = json!({ "reason": reason });
+        let _ = match &self.task_id {
+            Some(task_id) => self.log.emit_task(task_id, Stage::Task, "guard_refused", data),
+            None => self.log.emit(Stage::Task, "guard_refused", data),
+        };
     }
 
     /// Protect windows that were open before a harness run (see `guard`).
@@ -142,10 +183,14 @@ impl ActionRunner {
     }
 
     fn guarded(&self, f: impl FnOnce(&ProtectedWindows) -> Result<(), String>) -> Result<(), String> {
-        match self.guard.read().unwrap().as_ref() {
+        let result = match self.guard.read().unwrap().as_ref() {
             Some(g) => f(g),
             None => Ok(()),
+        };
+        if let Err(e) = &result {
+            self.log_refusal(e);
         }
+        result
     }
 
     /// For run_command: refused when it drives windows during a guarded run.
@@ -418,6 +463,18 @@ impl ActionRunner {
     }
 }
 
+/// The live desktop on Windows; none elsewhere.
+fn default_desktop() -> Option<Arc<dyn WindowProbe>> {
+    #[cfg(windows)]
+    {
+        Some(Arc::new(crate::guard::Win32Probe))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,7 +526,29 @@ mod tests {
         runner.click(1500, 500, Button::Left).unwrap();
         runner.type_text("ok").unwrap();
         assert!(runner.check_command("Stop-Process -Id 1").is_err());
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("guard_refused"), "refusals are logged: {text}");
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-guard"));
+    }
+
+    #[test]
+    fn focus_window_brings_only_the_runs_own_windows_forward() {
+        let (runner, backend, log) = runner("focus", Mode::Auto);
+        let (guard, desk) = crate::guard::tests::guard();
+        runner.set_desktop(desk.clone());
+        runner.set_guard(Arc::new(guard));
+        *desk.foreground.lock().unwrap() = 1;
+        // Both titles contain "form"; window 1 is protected, so 2 is chosen.
+        assert_eq!(runner.focus_window("FORM").unwrap(), "my form - Browser");
+        assert_eq!(*desk.foreground.lock().unwrap(), 2);
+        let err = runner.focus_window("Ryan's").unwrap_err();
+        assert!(err.starts_with("refused"), "{err}");
+        assert_eq!(*desk.foreground.lock().unwrap(), 2, "a protected window is never brought forward");
+        assert!(runner.focus_window("nothing like it").unwrap_err().contains("no open window"));
+        assert!(backend.names().is_empty(), "focusing sends no input");
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("\"focus\""), "the focus is an act line: {text}");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-focus"));
     }
 
     #[test]

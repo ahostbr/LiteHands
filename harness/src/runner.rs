@@ -11,6 +11,7 @@
 //!   the task finishes.
 
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -82,6 +83,9 @@ pub struct TaskReport {
     /// t_first_action - t_speech_end.
     pub latency_ms: Option<i64>,
     pub halt: Option<HaltReport>,
+    /// Windows this task opened that the harness closed after it, as
+    /// "closed|still open <exe> <hwnd> <title>" (Sentinel a32b9b58).
+    pub cleanup: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -96,6 +100,8 @@ pub struct RunOutcome {
     pub break_violation: bool,
     /// Windows open at the start of the run, protected from it.
     pub protected_count: usize,
+    /// Their handles and titles, "<hwnd> <title>".
+    pub protected_list: Vec<String>,
     /// Titles of protected windows that no longer exist at the end. The run
     /// fails when any are listed.
     pub protected_closed: Vec<String>,
@@ -121,10 +127,16 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
     // into them, and any that is gone at the end fails the run.
     let protected = if opts.protect_windows { lh_act::guard::snapshot() } else { Vec::new() };
     let protected_env = protected.iter().map(|w| w.hwnd.to_string()).collect::<Vec<_>>().join(",");
+    let start_set: HashSet<isize> = protected.iter().map(|w| w.hwnd).collect();
 
     for _rep in 1..=opts.repeat.max(1) {
         for (file, task) in &tasks {
             let mut obs = Observed::default();
+            let before_task: HashSet<isize> = if opts.protect_windows {
+                lh_act::guard::snapshot().iter().map(|w| w.hwnd).collect()
+            } else {
+                HashSet::new()
+            };
             let end = run_task(opts, &run_id, &log_file, file, task, &mut obs, &anchor, &protected_env);
             raw_lines.append(&mut obs.raw);
 
@@ -139,6 +151,9 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
                 None
             };
             let latency_ms = obs.first_action_ms.zip(obs.speech_end_ms).map(|(a, s)| a - s);
+            // After the verdict: close what this task opened, so a task that
+            // timed out with a dialog up does not hand it to the next one.
+            let cleanup = if opts.protect_windows { cleanup_task_windows(&start_set, &before_task) } else { Vec::new() };
             task_reports.push(TaskReport {
                 id: task.id.clone(),
                 file: file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -155,6 +170,7 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
                 t_first_action_ms: obs.first_action_ms,
                 latency_ms,
                 halt,
+                cleanup,
             });
         }
     }
@@ -172,8 +188,29 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
         raw_lines,
         break_violation,
         protected_count: protected.len(),
+        protected_list: protected.iter().map(|w| format!("{} {}", w.hwnd, w.title)).collect(),
         protected_closed,
     })
+}
+
+/// Close the windows a task opened (see `lh_act::guard::cleanup_targets`)
+/// and report each: closed, or still open a second later.
+fn cleanup_task_windows(start: &HashSet<isize>, before_task: &HashSet<isize>) -> Vec<String> {
+    let targets = lh_act::guard::cleanup_targets(start, before_task, &lh_act::guard::window_facts());
+    for t in &targets {
+        lh_act::guard::close_window(t.hwnd);
+        thread::sleep(Duration::from_millis(150));
+    }
+    if !targets.is_empty() {
+        thread::sleep(Duration::from_millis(1000));
+    }
+    targets
+        .iter()
+        .map(|t| {
+            let state = if lh_act::guard::still_open(t.hwnd) { "still open" } else { "closed" };
+            format!("{state} {} {} {:?}", t.process, t.hwnd, t.title)
+        })
+        .collect()
 }
 
 /// How one task's observation loop ended.

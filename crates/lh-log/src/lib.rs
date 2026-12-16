@@ -59,6 +59,8 @@ pub mod events {
     pub const SCROLL: &str = "scroll";
     pub const KEY: &str = "key";
     pub const DRAG: &str = "drag";
+    /// A window brought to the front by the focus_window tool.
+    pub const FOCUS: &str = "focus";
     /// A mark drawn on the overlay; touches no input.
     pub const DRAW: &str = "draw";
     pub const CONFIRM_WAIT: &str = "confirm_wait";

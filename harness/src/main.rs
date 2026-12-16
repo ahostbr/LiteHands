@@ -125,6 +125,9 @@ fn real_main() -> Result<i32, String> {
         for check in task.checks.iter().filter(|c| !c.ok) {
             println!("  check {} FAILED: {}", check.kind, check.detail);
         }
+        for line in &task.cleanup {
+            println!("  cleanup: {line}");
+        }
         if let Some(h) = &task.halt {
             println!(
                 "  break: ok={} sent={:?} halted={:?} latency_ms={:?} acts_after={:?}",
@@ -189,6 +192,7 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
         "break_panic": opts.break_panic,
         "break_violation": outcome.break_violation,
         "protected_windows": outcome.protected_count,
+        "protected_list": outcome.protected_list,
         "protected_closed": outcome.protected_closed,
         "p50_latency_ms": outcome.p50_latency_ms,
         "tasks": outcome.tasks,
