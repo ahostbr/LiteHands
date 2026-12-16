@@ -10,7 +10,9 @@
 //! (the real binary lands with WS5); tests point it at the stub.
 //!
 //! Exit codes: 3 usage/internal error; 1 if a `--break panic` assertion was
-//! violated or the baseline ratios fail (speed < 0.8x or accuracy < 0.5x);
+//! violated, a window that was open before the run is gone at its end (the
+//! window guard; `--no-window-guard` turns it off, for the runner's own tests),
+//! or the baseline ratios fail (speed < 0.8x or accuracy < 0.5x);
 //! 2 while `harness/baseline.toml` is empty (BASELINE MISSING, decision D13);
 //! 0 otherwise.
 
@@ -48,6 +50,7 @@ fn real_main() -> Result<i32, String> {
     let mut timeout: Option<u64> = None;
     let mut break_panic = false;
     let mut baseline_path: Option<PathBuf> = None;
+    let mut protect_windows = true;
 
     let rest = &args[1..];
     let mut i = 0;
@@ -58,6 +61,11 @@ fn real_main() -> Result<i32, String> {
                 .ok_or_else(|| format!("{name} requires a value"))
         };
         match rest[i].as_str() {
+            "--no-window-guard" => {
+                protect_windows = false;
+                i += 1;
+                continue;
+            }
             "--suite" => suite = Some(value("--suite")?),
             "--app" => app = value("--app")?,
             "--root" => root = PathBuf::from(value("--root")?),
@@ -106,6 +114,7 @@ fn real_main() -> Result<i32, String> {
         repeat,
         timeout_override: timeout,
         break_panic,
+        protect_windows,
     };
 
     let outcome = runner::run_suite(&opts)?;
@@ -123,6 +132,10 @@ fn real_main() -> Result<i32, String> {
             );
         }
     }
+    println!("protected windows (open before the run): {}", outcome.protected_count);
+    for title in &outcome.protected_closed {
+        println!("  PROTECTED WINDOW CLOSED during the run: {title:?}");
+    }
     match outcome.p50_latency_ms {
         Some(ms) => println!("p50 latency (t_first_action - t_speech_end): {ms} ms"),
         None => println!("p50 latency: n/a (no task produced an action)"),
@@ -134,7 +147,7 @@ fn real_main() -> Result<i32, String> {
     // Baseline gate (T1466 D13): empty baseline -> BASELINE MISSING, exit 2.
     // A break violation outranks the gate: acts after halt fail the run no
     // matter what the ratios say.
-    if outcome.break_violation {
+    if outcome.break_violation || !outcome.protected_closed.is_empty() {
         return Ok(1);
     }
     let baseline_path = baseline_path.unwrap_or(baseline_default);
@@ -175,6 +188,8 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
         "repeat": opts.repeat,
         "break_panic": opts.break_panic,
         "break_violation": outcome.break_violation,
+        "protected_windows": outcome.protected_count,
+        "protected_closed": outcome.protected_closed,
         "p50_latency_ms": outcome.p50_latency_ms,
         "tasks": outcome.tasks,
     });
@@ -185,7 +200,7 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
 }
 
 fn usage() -> String {
-    "usage: harness run --suite <name|dir> [--app <path>] [--break panic] [--repeat <n>]\n\
+    "usage: harness run --suite <name|dir> [--app <path>] [--break panic] [--repeat <n>] [--no-window-guard]\n\
      \x20          [--timeout <s>] [--root <dir>] [--log-dir <dir>] [--receipts <dir>]\n\
      \x20          [--baseline <file>]\n\
      \n\
@@ -194,7 +209,10 @@ fn usage() -> String {
      disk/geometry, and writes receipts/<ts>.jsonl. Defaults: --app litehands,\n\
      --root <cwd>, suite <root>/harness/suite/<name>, receipts <root>/harness/receipts,\n\
      baseline <root>/harness/baseline.toml.\n\
-     Exit: 0 ratios ok; 1 break violation or ratio fail; 2 baseline missing;\n\
+     Windows open at the start are protected: the app refuses input into them,\n\
+     and one that is gone at the end fails the run.\n\
+     Exit: 0 ratios ok; 1 break violation, protected window closed, or ratio fail;\n\
+     2 baseline missing;\n\
      3 usage/internal error."
         .to_string()
 }

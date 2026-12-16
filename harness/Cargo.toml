@@ -7,6 +7,8 @@ description = "LiteHands headless task-suite runner (T1466 WS1, sub-ws1-harness.
 
 [dependencies]
 lh-log = { path = "../crates/lh-log" }
+# Window snapshot + the protected-windows env contract (Sentinel 9878ee57).
+lh-act = { path = "../crates/lh-act" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

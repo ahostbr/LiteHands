@@ -85,6 +85,19 @@ fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
             return 2;
         }
     };
+    // Harness runs protect the windows that were open before the run.
+    match lh_act::guard::ProtectedWindows::from_env() {
+        Ok(Some(guard)) => {
+            let _ = log.emit(lh_log::Stage::Task, "protected_windows", serde_json::json!({ "count": guard.len() }));
+            rt.runner.set_guard(Arc::new(guard));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("LiteHands --script: {e}");
+            let _ = log.emit(lh_log::Stage::Task, "script_error", serde_json::json!({ "error": e }));
+            return 2;
+        }
+    }
     let safety = rt.safety.clone();
     let _ = std::thread::Builder::new().name("lh-stdin".into()).spawn(move || {
         for line in std::io::stdin().lines() {

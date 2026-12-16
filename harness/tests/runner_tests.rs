@@ -89,6 +89,9 @@ fn run_harness(root: &Path, extra: &[&str], envs: &[(&str, &str)]) -> Output {
         &root.join("logs").display().to_string(),
         "--receipts",
         &root.join("receipts").display().to_string(),
+        // The stub touches no window, and a real window closing during the
+        // test must not fail it.
+        "--no-window-guard",
     ]);
     cmd.args(extra);
     for (k, v) in envs {

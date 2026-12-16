@@ -1366,6 +1366,7 @@ dependencies = [
 name = "harness"
 version = "0.1.0"
 dependencies = [
+ "lh-act",
  "lh-log",
  "serde",
  "serde_json",

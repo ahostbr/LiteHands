@@ -48,6 +48,9 @@ pub struct Options {
     pub timeout_override: Option<u64>,
     /// `--break panic`: inject a halt mid-task and assert the receipt.
     pub break_panic: bool,
+    /// Snapshot the windows open at the start and protect them from the run
+    /// (Sentinel 9878ee57). Off only with `--no-window-guard` (runner tests).
+    pub protect_windows: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,6 +94,11 @@ pub struct RunOutcome {
     /// True if any `--break panic` assertion failed (halt missing or late,
     /// or acts after halt). The run fails when this is set.
     pub break_violation: bool,
+    /// Windows open at the start of the run, protected from it.
+    pub protected_count: usize,
+    /// Titles of protected windows that no longer exist at the end. The run
+    /// fails when any are listed.
+    pub protected_closed: Vec<String>,
 }
 
 /// Run the whole suite. Returns the outcome; writing the receipt and exit
@@ -109,10 +117,15 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
     let mut task_reports: Vec<TaskReport> = Vec::new();
     let mut break_violation = false;
 
+    // Every window open now is off limits to the run: the app refuses input
+    // into them, and any that is gone at the end fails the run.
+    let protected = if opts.protect_windows { lh_act::guard::snapshot() } else { Vec::new() };
+    let protected_env = protected.iter().map(|w| w.hwnd.to_string()).collect::<Vec<_>>().join(",");
+
     for _rep in 1..=opts.repeat.max(1) {
         for (file, task) in &tasks {
             let mut obs = Observed::default();
-            let end = run_task(opts, &run_id, &log_file, file, task, &mut obs, &anchor);
+            let end = run_task(opts, &run_id, &log_file, file, task, &mut obs, &anchor, &protected_env);
             raw_lines.append(&mut obs.raw);
 
             let verdict = verdict_for(task, &obs, &anchor, end);
@@ -147,12 +160,19 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
     }
 
     let latencies: Vec<i64> = task_reports.iter().filter_map(|t| t.latency_ms).collect();
+    let protected_closed = protected
+        .iter()
+        .filter(|w| !w.title.is_empty() && !lh_act::guard::still_open(w.hwnd))
+        .map(|w| w.title.clone())
+        .collect();
     Ok(RunOutcome {
         run_id,
         p50_latency_ms: median(&latencies),
         tasks: task_reports,
         raw_lines,
         break_violation,
+        protected_count: protected.len(),
+        protected_closed,
     })
 }
 
@@ -219,6 +239,7 @@ fn run_task(
     task: &TaskDef,
     obs: &mut Observed,
     anchor: &Path,
+    protected_env: &str,
 ) -> RunEnd {
     let timeout_s = opts.timeout_override.unwrap_or(task.timeout_s);
     obs.effective_timeout_s = timeout_s;
@@ -247,6 +268,7 @@ fn run_task(
         .current_dir(&opts.root)
         .env(lh_log::LOG_DIR_ENV, &opts.log_dir)
         .env("LITEHANDS_RUN_ID", run_id)
+        .env(lh_act::guard::PROTECTED_ENV, protected_env)
         .stdin(Stdio::piped())
         .spawn()
     {

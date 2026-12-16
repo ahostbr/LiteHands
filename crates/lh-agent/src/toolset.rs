@@ -300,6 +300,7 @@ fn execute_inner(
         }
         "run_command" => {
             let command = text(&args, "command")?;
+            runner.check_command(&command)?;
             gate("run_command", format!("run {command}"))?;
             let cwd = args.get("cwd").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
             let timeout_s = args
@@ -327,6 +328,7 @@ fn execute_inner(
         }
         "open_url" => {
             let url = text(&args, "url")?;
+            runner.check_open_url()?;
             gate("open_url", format!("open {url}"))?;
             tools.open_url(&url).map(ok)
         }

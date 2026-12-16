@@ -17,6 +17,7 @@ use lh_log::{Log, Stage, events};
 use serde_json::{Value, json};
 
 use crate::{
+    guard::ProtectedWindows,
     input::{Button, InputBackend, InputEvent, MouseEvent},
     safety::Safety,
 };
@@ -110,6 +111,8 @@ pub struct ActionRunner {
     slot: Mutex<ConfirmSlot>,
     answered: Condvar,
     surface: RwLock<Option<Arc<dyn Surface>>>,
+    /// Harness runs only: windows open before the run, never to be touched.
+    guard: RwLock<Option<Arc<ProtectedWindows>>>,
 }
 
 impl ActionRunner {
@@ -129,7 +132,30 @@ impl ActionRunner {
             slot: Mutex::new(ConfirmSlot::default()),
             answered: Condvar::new(),
             surface: RwLock::new(None),
+            guard: RwLock::new(None),
         })
+    }
+
+    /// Protect windows that were open before a harness run (see `guard`).
+    pub fn set_guard(&self, guard: Arc<ProtectedWindows>) {
+        *self.guard.write().unwrap() = Some(guard);
+    }
+
+    fn guarded(&self, f: impl FnOnce(&ProtectedWindows) -> Result<(), String>) -> Result<(), String> {
+        match self.guard.read().unwrap().as_ref() {
+            Some(g) => f(g),
+            None => Ok(()),
+        }
+    }
+
+    /// For run_command: refused when it drives windows during a guarded run.
+    pub fn check_command(&self, command: &str) -> Result<(), String> {
+        self.guarded(|g| g.check_command(command))
+    }
+
+    /// For open_url: refused during a guarded run (it lands in an open window).
+    pub fn check_open_url(&self) -> Result<(), String> {
+        self.guarded(|g| g.check_open_url())
     }
 
     pub fn set_surface(&self, surface: Arc<dyn Surface>) {
@@ -273,6 +299,7 @@ impl ActionRunner {
     }
 
     pub fn double_click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
+        self.guarded(|g| g.check_at(x, y))?;
         self.approve("click", format!("{button:?} double click at {x}, {y}"), Some((x, y)))?;
         self.safety.act(|| {
             self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}"), "count": 2 }))?;
@@ -290,6 +317,7 @@ impl ActionRunner {
     /// mid-drag stops it and the halt hook lets go of the button.
     pub fn drag(&self, from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), String> {
         const STEPS: i32 = 8;
+        self.guarded(|g| g.check_at(from.0, from.1).and(g.check_at(to.0, to.1)))?;
         self.approve(
             "drag",
             format!("{button:?} drag from {}, {} to {}, {}", from.0, from.1, to.0, to.1),
@@ -339,6 +367,7 @@ impl ActionRunner {
     }
 
     pub fn click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
+        self.guarded(|g| g.check_at(x, y))?;
         self.approve("click", format!("{button:?} click at {x}, {y}"), Some((x, y)))?;
         self.safety.act(|| {
             self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}") }))?;
@@ -349,16 +378,20 @@ impl ActionRunner {
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
+        self.guarded(|g| g.check_foreground())?;
         self.approve("type", format!("type {text:?}"), None)?;
         self.safety.act(|| self.log_act(events::TYPE, json!({ "text": text })))?;
-        // One gate per character: a halt stops the rest of a long text.
+        // One gate per character: a halt stops the rest of a long text, and
+        // focus moving to a protected window mid-text stops it too.
         for c in text.chars() {
+            self.guarded(|g| g.check_foreground())?;
             self.safety.act(|| self.inject(InputEvent::Char(c)))?;
         }
         Ok(())
     }
 
     pub fn scroll(&self, amount: i32) -> Result<(), String> {
+        self.guarded(|g| g.check_cursor())?;
         self.approve("scroll", format!("scroll {amount}"), None)?;
         self.safety.act(|| {
             self.log_act(events::SCROLL, json!({ "amount": amount }))?;
@@ -369,6 +402,7 @@ impl ActionRunner {
     /// Key chord: pressed together in order, released in reverse.
     pub fn chord(&self, vks: &[u16]) -> Result<(), String> {
         let names: Vec<String> = vks.iter().map(|vk| format!("0x{vk:02X}")).collect();
+        self.guarded(|g| g.check_foreground())?;
         self.approve("key", format!("press keys {}", names.join("+")), None)?;
         self.safety.act(|| {
             self.log_act(events::KEY, json!({ "vks": vks }))?;
@@ -415,6 +449,27 @@ mod tests {
             assert!(text.contains(&format!("\"{event}\"")), "missing {event} line");
         }
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-auto"));
+    }
+
+    #[test]
+    fn protected_windows_get_no_input_and_no_act_line() {
+        let (runner, backend, log) = runner("guard", Mode::Auto);
+        let (guard, desk) = crate::guard::tests::guard();
+        runner.set_guard(Arc::new(guard));
+        assert!(runner.click(500, 500, Button::Left).is_err(), "click on a protected window");
+        assert!(runner.drag((1500, 500), (500, 500), Button::Left).is_err(), "drop onto one");
+        *desk.foreground.lock().unwrap() = 1;
+        assert!(runner.type_text("hi").is_err(), "typing into one");
+        assert!(runner.chord(&[0x12, 0x73]).is_err(), "Alt+F4 on one");
+        assert!(backend.names().is_empty(), "nothing was sent: {:?}", backend.names());
+        let text = std::fs::read_to_string(log.path()).unwrap_or_default();
+        assert!(!text.contains("\"act\""), "no act line for a refused action: {text}");
+        // The run's own window is fine.
+        *desk.foreground.lock().unwrap() = 2;
+        runner.click(1500, 500, Button::Left).unwrap();
+        runner.type_text("ok").unwrap();
+        assert!(runner.check_command("Stop-Process -Id 1").is_err());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-guard"));
     }
 
     #[test]

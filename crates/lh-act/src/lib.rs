@@ -24,6 +24,7 @@ pub use lh_log;
 pub use lh_perceive;
 
 pub mod actions;
+pub mod guard;
 pub mod hotkey;
 pub mod input;
 pub mod kbhook;
