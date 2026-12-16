@@ -58,6 +58,9 @@ pub mod events {
     pub const COMMAND: &str = "command";
     pub const SCROLL: &str = "scroll";
     pub const KEY: &str = "key";
+    pub const DRAG: &str = "drag";
+    /// A mark drawn on the overlay; touches no input.
+    pub const DRAW: &str = "draw";
     pub const CONFIRM_WAIT: &str = "confirm_wait";
     pub const HALT: &str = "halt";
     /// Stage `task`: the user explicitly ended a halt.

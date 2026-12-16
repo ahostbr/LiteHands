@@ -1985,6 +1985,7 @@ dependencies = [
  "lh-act",
  "lh-log",
  "litetui-backends",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tokio",

@@ -23,7 +23,7 @@ use lh_act::actions::{ActionRunner, Mode, Surface};
 use lh_act::input::{InputBackend, SendInputBackend};
 use lh_act::safety::Safety;
 use lh_act::tools::{ShellLauncher, Tools};
-use lh_agent::agent::{AgentLoop, TaskInput, TaskOutcome};
+use lh_agent::agent::{AgentLoop, ModelChoice, Shot, TaskInput, TaskOutcome};
 use lh_agent::backend::{BackendKind, BackendSettings, build_backend, build_backend_raw};
 use lh_agent::control::{FrameProvider, ModeSnapshot};
 use lh_log::{Log, Stage};
@@ -37,6 +37,8 @@ use lh_voice::tts::{SapiBackend, TtsBackend, VoiceApiBackend};
 
 /// Frame cadence for the "what it sees" thumbnails.
 pub const FRAME_INTERVAL_MS: u64 = 800;
+/// Where Basalt listens unless settings say otherwise.
+pub const DEFAULT_BASALT_URL: &str = "http://127.0.0.1:8091";
 /// One 30 ms mic frame (16 kHz mono).
 const MIC_FRAME_SAMPLES: usize = 480;
 
@@ -129,9 +131,92 @@ fn settings_to_backend(s: &AppSettings) -> BackendSettings {
         model: s.model.clone(),
         api_key: None,
         vision: true,
-        video: true,
+        // The loop sends screenshots, never video, and the served Qwen4 says
+        // `video off` until FFmpeg sits beside Basalt (D14).
+        video: false,
         hard_step_claude: s.hard_step_claude,
     }
+}
+
+/// The model id for requests. Only Basalt is asked which model it has
+/// loaded: an LM Studio-style server lists models it has NOT loaded, and
+/// naming one of those loads it. Every other backend needs a name.
+fn model_choice(s: &AppSettings) -> Result<ModelChoice, String> {
+    if let Some(model) = s.model.clone().filter(|m| !m.trim().is_empty()) {
+        return Ok(ModelChoice::Named(model));
+    }
+    match parse_backend_kind(&s.backend)? {
+        BackendKind::Basalt => Ok(ModelChoice::Served {
+            base_url: s.base_url.clone().unwrap_or_else(|| DEFAULT_BASALT_URL.to_string()),
+        }),
+        _ => Err(format!("the {} backend needs a model name in settings", s.backend)),
+    }
+}
+
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        rest.split(['/', ':']).next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+}
+
+/// Where the primary backend's requests go when that is off this machine:
+/// those are logged as `cloud/call`.
+fn cloud_endpoint(s: &AppSettings) -> Option<String> {
+    let url = match parse_backend_kind(&s.backend).ok()? {
+        BackendKind::Basalt => s.base_url.clone().unwrap_or_else(|| DEFAULT_BASALT_URL.to_string()),
+        BackendKind::OpenAiCompatible => s.base_url.clone()?,
+        BackendKind::Anthropic => s.base_url.clone().unwrap_or_else(|| "https://api.anthropic.com".to_string()),
+        BackendKind::CloudOpenai => s.base_url.clone().unwrap_or_else(|| "https://api.openai.com".to_string()),
+        BackendKind::ClaudeCli => return Some("claude-cli (Anthropic)".to_string()),
+    };
+    (!is_loopback(&url)).then_some(url)
+}
+
+/// RUNTIME ONLY: a fresh screenshot of every monitor, downscaled to long
+/// side 1280 (`lh_perceive::idle`), with the monitor it shows.
+pub fn capture_shots() -> Result<Vec<Shot>, String> {
+    let layout = lh_perceive::capture::enumerate()?;
+    layout
+        .monitors()
+        .iter()
+        .map(|m| {
+            let rgba = lh_perceive::capture::capture_monitor(m)?;
+            let frame = lh_perceive::idle::downscale_png(m, &rgba)?;
+            Ok(Shot { monitor: *m, w: frame.w, h: frame.h, png: frame.png })
+        })
+        .collect()
+}
+
+/// Every loop is built here, so each gets the shared busy flag, the fresh
+/// screenshots and its cloud endpoints. Builds offline: nothing is called.
+fn build_loop(
+    s: &AppSettings,
+    runner: &Arc<ActionRunner>,
+    tools: &Arc<Tools>,
+    safety: &Arc<Safety>,
+    log: &Arc<Log>,
+    busy: &Arc<AtomicBool>,
+) -> Result<AgentLoop, String> {
+    let primary = build_backend(&settings_to_backend(s))?;
+    let escalation = build_escalation(s)?;
+    let escalation_cloud = escalation.as_ref().map(|_| "claude-cli (Anthropic)".to_string());
+    Ok(AgentLoop::new(
+        primary,
+        escalation,
+        s.hard_step_claude,
+        runner.clone(),
+        tools.clone(),
+        safety.clone(),
+        log.clone(),
+        model_choice(s)?,
+    )?
+    .sharing_busy(busy.clone())
+    .with_screens(Arc::new(capture_shots))
+    .with_cloud_endpoints(cloud_endpoint(s), escalation_cloud))
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +227,7 @@ fn settings_to_backend(s: &AppSettings) -> BackendSettings {
 /// feed the thumbnails (`GET /frame/<id>`) and task input (perception
 /// parts), so what the user sees is what the model gets.
 pub struct FrameStore {
-    frames: Mutex<HashMap<u32, Vec<u8>>>,
+    frames: Mutex<HashMap<u32, Shot>>,
     ids: Mutex<Vec<u32>>,
 }
 
@@ -154,26 +239,23 @@ impl FrameStore {
         }
     }
 
-    /// Capture + PNG-encode every monitor in `layout`. A monitor that fails
-    /// this tick keeps its previous frame (monitor_lost is logged by the
-    /// capture loop's caller, not here).
+    /// Capture every monitor in `layout`, downscaled to long side 1280 (the
+    /// size the model is sent). A monitor that fails this tick keeps its
+    /// previous frame (monitor_lost is logged by the capture loop's caller).
     pub fn refresh_from_layout(&self, layout: &Layout) {
         for m in layout.monitors() {
-            match lh_perceive::capture::capture_monitor(m) {
-                Ok(rgba) => match encode_png(&rgba, m.width, m.height) {
-                    Ok(png) => {
-                        self.frames.lock().unwrap().insert(m.id, png);
-                    }
-                    Err(_) => {}
-                },
-                Err(_) => {}
+            let shot = lh_perceive::capture::capture_monitor(m)
+                .and_then(|rgba| lh_perceive::idle::downscale_png(m, &rgba))
+                .map(|f| Shot { monitor: *m, w: f.w, h: f.h, png: f.png });
+            if let Ok(shot) = shot {
+                self.frames.lock().unwrap().insert(m.id, shot);
             }
         }
         *self.ids.lock().unwrap() = layout.ids();
     }
 
     /// All frames in monitor order — the task's perception parts.
-    pub fn all_png(&self) -> Vec<Vec<u8>> {
+    pub fn shots(&self) -> Vec<Shot> {
         let frames = self.frames.lock().unwrap();
         let ids = self.ids.lock().unwrap();
         ids.iter().filter_map(|id| frames.get(id).cloned()).collect()
@@ -185,7 +267,7 @@ impl FrameProvider for FrameStore {
         self.ids.lock().unwrap().clone()
     }
     fn latest_png(&self, monitor: u32) -> Option<Vec<u8>> {
-        self.frames.lock().unwrap().get(&monitor).cloned()
+        self.frames.lock().unwrap().get(&monitor).map(|s| s.png.clone())
     }
 }
 
@@ -286,6 +368,8 @@ pub struct Runtime {
     pub frames: Arc<FrameStore>,
     pub runner: Arc<ActionRunner>,
     pub tools: Arc<Tools>,
+    /// One busy flag for every loop the runtime ever builds.
+    busy: Arc<AtomicBool>,
     /// Swapped wholesale when the backend or the hard-step switch changes;
     /// a task in flight keeps the loop it started with.
     pub loop_cell: RwLock<Arc<AgentLoop>>,
@@ -319,20 +403,9 @@ impl Runtime {
             parse_act(&settings.act),
         );
         let tools = Tools::new(log.clone(), safety.clone(), None, Arc::new(ShellLauncher));
+        let busy = Arc::new(AtomicBool::new(false));
+        let loop_ = build_loop(&settings, &runner, &tools, &safety, &log, &busy)?;
         let settings = Arc::new(Mutex::new(settings));
-        let (primary, model) = build_loop_backend(&settings.lock().unwrap())?;
-        let escalation = build_escalation(&settings.lock().unwrap())?;
-        let hard = settings.lock().unwrap().hard_step_claude;
-        let loop_ = AgentLoop::new(
-            primary,
-            escalation,
-            hard,
-            runner.clone(),
-            tools.clone(),
-            safety.clone(),
-            log.clone(),
-            model,
-        )?;
         Ok(Arc::new(Self {
             log,
             safety,
@@ -341,6 +414,7 @@ impl Runtime {
             frames: Arc::new(FrameStore::new()),
             runner,
             tools,
+            busy,
             loop_cell: RwLock::new(Arc::new(loop_)),
             ptt_held: Arc::new(AtomicBool::new(false)),
             ptt_installed: AtomicBool::new(false),
@@ -403,18 +477,7 @@ impl Runtime {
         // 2. Backend-affecting change: build the new loop FIRST so a
         //    failure leaves every old state intact.
         if loop_rebuild {
-            let (primary, model) = build_loop_backend(&candidate)?;
-            let escalation = build_escalation(&candidate)?;
-            let new_loop = AgentLoop::new(
-                primary,
-                escalation,
-                candidate.hard_step_claude,
-                self.runner.clone(),
-                self.tools.clone(),
-                self.safety.clone(),
-                self.log.clone(),
-                model,
-            )?;
+            let new_loop = build_loop(&candidate, &self.runner, &self.tools, &self.safety, &self.log, &self.busy)?;
             *self.loop_cell.write().unwrap() = Arc::new(new_loop);
         }
 
@@ -467,7 +530,7 @@ impl Runtime {
         TaskInput {
             task_id: task_id.to_string(),
             transcript: transcript.to_string(),
-            images: self.frames.all_png(),
+            shots: self.frames.shots(),
             system: None,
         }
     }
@@ -655,11 +718,10 @@ impl Runtime {
     }
 }
 
-fn build_loop_backend(s: &AppSettings) -> Result<(Arc<dyn litetui_backends::backend::Backend>, String), String> {
-    let bs = settings_to_backend(s);
-    let backend = build_backend(&bs)?;
-    let model = s.model.clone().unwrap_or_else(|| s.backend.clone());
-    Ok((backend, model))
+/// The Claude CLI escalation backend's settings. Its model is the CLI's own
+/// default: `s.model` names the LOCAL model and means nothing to Claude.
+fn escalation_settings() -> BackendSettings {
+    BackendSettings { kind: BackendKind::ClaudeCli, model: None, ..BackendSettings::default() }
 }
 
 fn build_escalation(s: &AppSettings) -> Result<Option<Arc<dyn litetui_backends::backend::Backend>>, String> {
@@ -669,10 +731,7 @@ fn build_escalation(s: &AppSettings) -> Result<Option<Arc<dyn litetui_backends::
     // ClaudeCli is text-only by construction (honest placeholders for
     // images); it is valid as the escalation backend, never the primary —
     // build_backend_raw skips the caps gate on purpose.
-    let mut cs = BackendSettings::default();
-    cs.kind = BackendKind::ClaudeCli;
-    cs.model = s.model.clone();
-    Ok(Some(build_backend_raw(&cs)?))
+    Ok(Some(build_backend_raw(&escalation_settings())?))
 }
 
 // ---------------------------------------------------------------------------
@@ -760,13 +819,14 @@ mod tests {
     fn submit_logs_the_user_turn_and_carries_frames() {
         let (rt, log, dir) = test_rt("submit");
         // Seed one frame so the perception parts are observable.
-        rt.frames.frames.lock().unwrap().insert(3, b"PNG3".to_vec());
+        let shot = fake_shot(3, b"PNG3");
+        rt.frames.frames.lock().unwrap().insert(3, shot.clone());
         rt.frames.ids.lock().unwrap().push(3);
 
         let input = rt.submit("t-1", "open explorer", "api");
         assert_eq!(input.task_id, "t-1");
         assert_eq!(input.transcript, "open explorer");
-        assert_eq!(input.images, vec![b"PNG3".to_vec()]);
+        assert_eq!(input.shots, vec![shot]);
 
         let text = std::fs::read_to_string(log.path()).unwrap();
         assert!(text.contains("user_turn"), "{text}");
@@ -775,15 +835,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fake_shot(id: u32, png: &[u8]) -> Shot {
+        let monitor = lh_perceive::monitors::Monitor { id, left: 0, top: 0, width: 1920, height: 1080, primary: false, scale: 1.0 };
+        Shot { monitor, w: 1280, h: 720, png: png.to_vec() }
+    }
+
     #[test]
     fn frame_store_orders_by_monitor_and_serves_provider() {
         let store = FrameStore::new();
-        assert!(store.all_png().is_empty());
+        assert!(store.shots().is_empty());
         assert!(<FrameStore as FrameProvider>::latest_png(&store, 0).is_none());
-        store.frames.lock().unwrap().insert(1, b"B".to_vec());
-        store.frames.lock().unwrap().insert(0, b"A".to_vec());
+        store.frames.lock().unwrap().insert(1, fake_shot(1, b"B"));
+        store.frames.lock().unwrap().insert(0, fake_shot(0, b"A"));
         *store.ids.lock().unwrap() = vec![0, 1];
-        assert_eq!(store.all_png(), vec![b"A".to_vec(), b"B".to_vec()]);
+        let pngs: Vec<Vec<u8>> = store.shots().into_iter().map(|s| s.png).collect();
+        assert_eq!(pngs, vec![b"A".to_vec(), b"B".to_vec()]);
         assert_eq!(
             <FrameStore as FrameProvider>::monitor_ids(&store),
             vec![0, 1]
@@ -804,6 +870,37 @@ mod tests {
         assert_eq!(&png[1..4], b"PNG", "png magic");
         // Wrong dims are refused, not silently truncated.
         assert!(encode_png(&rgba, 3, 3).is_err());
+    }
+
+    /// "basalt" used to go out as the model id; the escalation got the local
+    /// model's name; video was declared though nothing sends it.
+    #[test]
+    fn model_ids_cloud_lines_and_capabilities() {
+        let mut s = AppSettings::default();
+        assert_eq!(
+            model_choice(&s).unwrap(),
+            ModelChoice::Served { base_url: DEFAULT_BASALT_URL.to_string() }
+        );
+        s.model = Some("Qwen4-35B".into());
+        assert_eq!(model_choice(&s).unwrap(), ModelChoice::Named("Qwen4-35B".into()));
+        s.model = None;
+        s.backend = "openai_compatible".into();
+        s.base_url = Some("http://127.0.0.1:1234".into());
+        assert!(model_choice(&s).unwrap_err().contains("needs a model name"), "never guess on a server that loads on demand");
+
+        assert_eq!(escalation_settings().model, None);
+        assert!(!settings_to_backend(&AppSettings::default()).video);
+
+        assert_eq!(cloud_endpoint(&AppSettings::default()), None, "local Basalt is not cloud");
+        s.base_url = Some("http://192.168.1.20:1234/v1".into());
+        assert_eq!(cloud_endpoint(&s).as_deref(), Some("http://192.168.1.20:1234/v1"), "the LAN leaves the machine");
+        s.backend = "anthropic".into();
+        s.base_url = None;
+        assert_eq!(cloud_endpoint(&s).as_deref(), Some("https://api.anthropic.com"));
+        for local in ["http://localhost:8091", "http://127.0.0.1:8091/v1", "http://[::1]:8091"] {
+            assert!(is_loopback(local), "{local}");
+        }
+        assert!(!is_loopback("http://127example.com"), "a host named like loopback is not");
     }
 
     #[test]

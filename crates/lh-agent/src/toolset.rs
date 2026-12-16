@@ -2,10 +2,16 @@
 //! the dispatch glue from a model tool call to lh-act's `ActionRunner` /
 //! `Tools`.
 //!
-//! Confirm mode (T3.5/D6): clicks and typing gate inside `ActionRunner`;
-//! the side-effecting tools that are not input actions (run_command,
-//! open_app, open_url, write_file) gate here through
-//! `ActionRunner::wait_for_confirm`. read_file is read-only and never gates.
+//! Coordinates (T2.4): the model is sent one screenshot per monitor, each
+//! introduced by `layout::describe`, and gives points as `{monitor, x, y}`
+//! in that screenshot's pixels. [`Screen`] remembers what was sent, and
+//! `layout::to_screen` maps a point back to virtual-desktop pixels. A point
+//! outside the screenshot is refused, never clamped.
+//!
+//! Confirm mode (T3.5/D6): input actions gate inside `ActionRunner`; the
+//! side-effecting tools that are not input actions (run_command, open_app,
+//! open_url, write_file) gate here through `ActionRunner::wait_for_confirm`.
+//! read_file and draw touch nothing and never gate.
 //!
 //! Every executed tool's own act lines are logged by lh-act (WS3); the loop
 //! adds one model-stage `tool_call` line per call (name + outcome).
@@ -13,12 +19,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use lh_act::actions::ActionRunner;
+use lh_act::actions::{ActionRunner, Mark, MarkKind};
 use lh_act::input::Button;
+use lh_act::lh_perceive::{layout, monitors::Monitor};
 use lh_act::tools::Tools;
 use litetui_backends::request::ToolCall;
 use litetui_backends::request::ToolSpec;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Cap on what a tool result may put back into the model's context.
 const RESULT_CAP: usize = 8000;
@@ -30,112 +37,159 @@ pub fn default_run_command_timeout() -> u64 {
     DEFAULT_TIMEOUT_S
 }
 
+/// One screenshot the model was sent: which monitor, at what size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub monitor: Monitor,
+    pub w: u32,
+    pub h: u32,
+}
+
+fn place_props(extra: Value) -> Value {
+    let mut props = json!({
+        "monitor": { "type": "integer", "description": "Monitor id, from the text before its screenshot." },
+        "x": { "type": "integer", "description": "Pixels from the left of that monitor's screenshot." },
+        "y": { "type": "integer", "description": "Pixels from the top of that monitor's screenshot." },
+    });
+    if let (Some(props), Some(extra)) = (props.as_object_mut(), extra.as_object()) {
+        props.extend(extra.clone());
+    }
+    props
+}
+
+fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        parameters: json!({ "type": "object", "properties": properties, "required": required }),
+    }
+}
+
 /// The fixed tool set the model can call (T5.1 / WS3).
 pub fn tool_specs() -> Vec<ToolSpec> {
+    let button = json!({ "button": { "type": "string", "enum": ["left", "right", "middle"] } });
     vec![
-        ToolSpec {
-            name: "point".into(),
-            description: "Move the mouse pointer to a screen coordinate (virtual desktop space, pixels).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } },
-                "required": ["x", "y"],
+        spec(
+            "point",
+            "Move the mouse pointer to a point and show the pointer ring there.",
+            place_props(json!({})),
+            &["monitor", "x", "y"],
+        ),
+        spec("click", "Click at a point. button defaults to left.", place_props(button.clone()), &["monitor", "x", "y"]),
+        spec("double_click", "Double-click at a point with the left button.", place_props(json!({})), &["monitor", "x", "y"]),
+        spec(
+            "drag",
+            "Press at x, y, move to to_x, to_y on the same monitor, release.",
+            place_props(json!({
+                "to_x": { "type": "integer" },
+                "to_y": { "type": "integer" },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+            })),
+            &["monitor", "x", "y", "to_x", "to_y"],
+        ),
+        spec(
+            "scroll",
+            "Turn the mouse wheel by notches: positive scrolls up, negative down. Give monitor, x, y to move over that point first.",
+            place_props(json!({ "amount": { "type": "integer" } })),
+            &["amount"],
+        ),
+        spec(
+            "type",
+            "Type text with the keyboard. A newline presses Enter.",
+            json!({ "text": { "type": "string" } }),
+            &["text"],
+        ),
+        spec(
+            "key",
+            "Press a key or a chord, held together and released in reverse: \"enter\", \"esc\", \"ctrl+s\", \"alt+tab\", \"ctrl+shift+n\", \"f5\".",
+            json!({ "keys": { "type": "string" } }),
+            &["keys"],
+        ),
+        spec(
+            "draw",
+            "Draw on the screen to show the user something; touches no input. ring: at x, y. box: corners x, y and to_x, to_y. arrow: from x, y to to_x, to_y. Marks stay until the task ends.",
+            place_props(json!({
+                "shape": { "type": "string", "enum": ["ring", "box", "arrow"] },
+                "to_x": { "type": "integer" },
+                "to_y": { "type": "integer" },
+                "label": { "type": "string" },
+            })),
+            &["shape", "monitor", "x", "y"],
+        ),
+        spec(
+            "run_command",
+            "Run a PowerShell command (hidden window, cwd + timeout, output captured).",
+            json!({
+                "command": { "type": "string" },
+                "cwd": { "type": "string" },
+                "timeout_s": { "type": "integer" },
             }),
-        },
-        ToolSpec {
-            name: "click".into(),
-            description: "Click at a screen coordinate. button defaults to \"left\"; also \"right\", \"middle\".".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                },
-                "required": ["x", "y"],
-            }),
-        },
-        ToolSpec {
-            name: "type".into(),
-            description: "Type text with the keyboard (Unicode).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "text": { "type": "string" } },
-                "required": ["text"],
-            }),
-        },
-        ToolSpec {
-            name: "scroll".into(),
-            description: "Scroll the mouse wheel. Positive = up/away, negative = down/toward.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "amount": { "type": "integer" } },
-                "required": ["amount"],
-            }),
-        },
-        ToolSpec {
-            name: "run_command".into(),
-            description: "Run a PowerShell command (hidden window, cwd + timeout, output captured).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "timeout_s": { "type": "integer" },
-                },
-                "required": ["command"],
-            }),
-        },
-        ToolSpec {
-            name: "open_app".into(),
-            description: "Open an application or file by path/program name (ShellExecute).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "name": { "type": "string" } },
-                "required": ["name"],
-            }),
-        },
-        ToolSpec {
-            name: "open_url".into(),
-            description: "Open a URL in the default browser.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "url": { "type": "string" } },
-                "required": ["url"],
-            }),
-        },
-        ToolSpec {
-            name: "read_file".into(),
-            description: "Read a UTF-8 text file from disk.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"],
-            }),
-        },
-        ToolSpec {
-            name: "write_file".into(),
-            description: "Write UTF-8 text to a file on disk (overwrites).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "content": { "type": "string" },
-                },
-                "required": ["path", "content"],
-            }),
-        },
+            &["command"],
+        ),
+        spec(
+            "open_app",
+            "Open an application or file by path/program name (ShellExecute).",
+            json!({ "name": { "type": "string" } }),
+            &["name"],
+        ),
+        spec("open_url", "Open a URL in the default browser.", json!({ "url": { "type": "string" } }), &["url"]),
+        spec("read_file", "Read a UTF-8 text file from disk.", json!({ "path": { "type": "string" } }), &["path"]),
+        spec(
+            "write_file",
+            "Write UTF-8 text to a file on disk (overwrites).",
+            json!({ "path": { "type": "string" }, "content": { "type": "string" } }),
+            &["path", "content"],
+        ),
     ]
 }
 
 fn parse_button(args: &Value) -> Result<Button, String> {
     match args.get("button").and_then(|b| b.as_str()) {
-        None => Ok(Button::Left),
-        Some("left") => Ok(Button::Left),
+        None | Some("left") => Ok(Button::Left),
         Some("right") => Ok(Button::Right),
         Some("middle") => Ok(Button::Middle),
         Some(other) => Err(format!("unknown button {other:?}")),
     }
+}
+
+/// `"ctrl+shift+s"` → virtual-key codes, in order.
+pub fn parse_keys(spec: &str) -> Result<Vec<u16>, String> {
+    spec.split('+')
+        .map(|part| {
+            let part = part.trim().to_ascii_lowercase();
+            let vk = match part.as_str() {
+                "ctrl" | "control" => 0x11,
+                "shift" => 0x10,
+                "alt" => 0x12,
+                "win" | "windows" | "meta" => 0x5B,
+                "enter" | "return" => 0x0D,
+                "tab" => 0x09,
+                "esc" | "escape" => 0x1B,
+                "backspace" => 0x08,
+                "delete" | "del" => 0x2E,
+                "insert" => 0x2D,
+                "home" => 0x24,
+                "end" => 0x23,
+                "pageup" => 0x21,
+                "pagedown" => 0x22,
+                "up" => 0x26,
+                "down" => 0x28,
+                "left" => 0x25,
+                "right" => 0x27,
+                "space" => 0x20,
+                p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => {
+                    p.as_bytes()[0].to_ascii_uppercase() as u16
+                }
+                p if p.len() > 1 && p.starts_with('f') => match p[1..].parse::<u16>() {
+                    Ok(n) if (1..=24).contains(&n) => 0x6F + n,
+                    _ => return Err(format!("unknown key {p:?} in {spec:?}")),
+                },
+                "" => return Err(format!("empty key in {spec:?}")),
+                other => return Err(format!("unknown key {other:?} in {spec:?}")),
+            };
+            Ok(vk)
+        })
+        .collect()
 }
 
 fn cap(s: String) -> String {
@@ -150,103 +204,137 @@ fn cap(s: String) -> String {
 /// Execute one model tool call; returns the text fed back as the tool
 /// result. Errors become result text (the model sees and can react); they
 /// are never silently swallowed.
-pub fn execute_tool(runner: &Arc<ActionRunner>, tools: &Arc<Tools>, call: &ToolCall) -> String {
-    match execute_inner(runner, tools, call) {
+pub fn execute_tool(runner: &Arc<ActionRunner>, tools: &Arc<Tools>, screens: &[Screen], call: &ToolCall) -> String {
+    match execute_inner(runner, tools, screens, call) {
         Ok(s) => s,
         Err(e) => format!("error: {e}"),
     }
 }
 
+fn int(args: &Value, key: &str) -> Result<i64, String> {
+    args.get(key).and_then(|v| v.as_i64()).ok_or_else(|| format!("{key} is missing or not an integer"))
+}
+
+fn text(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{key} is missing or not a string"))
+}
+
+/// `(x_key, y_key)` of `args` on the screenshot of `args.monitor`, in
+/// virtual-desktop pixels.
+fn place(args: &Value, screens: &[Screen], x_key: &str, y_key: &str) -> Result<(i32, i32), String> {
+    let id = int(args, "monitor")?;
+    let (x, y) = (int(args, x_key)?, int(args, y_key)?);
+    let screen = screens.iter().find(|s| i64::from(s.monitor.id) == id).ok_or_else(|| {
+        let ids: Vec<String> = screens.iter().map(|s| s.monitor.id.to_string()).collect();
+        format!(
+            "no screenshot of monitor {id} was sent (monitors: {})",
+            if ids.is_empty() { "none".to_string() } else { ids.join(", ") }
+        )
+    })?;
+    let (x, y) = (i32::try_from(x).map_err(|_| "x is out of range")?, i32::try_from(y).map_err(|_| "y is out of range")?);
+    layout::to_screen(&screen.monitor, screen.w, screen.h, x, y)
+}
+
 fn execute_inner(
     runner: &Arc<ActionRunner>,
     tools: &Arc<Tools>,
+    screens: &[Screen],
     call: &ToolCall,
 ) -> Result<String, String> {
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
         Err(e) => return Err(format!("tool arguments are not valid JSON: {e}")),
     };
-    let num = |key: &str| -> Result<i64, String> {
-        args.get(key)
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| format!("error: {key} is missing or not an integer"))
-    };
-    let text = |key: &str| -> Result<String, String> {
-        args.get(key)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| format!("error: {key} is missing or not a string"))
-    };
+    let ok = |_| "ok".to_string();
     let gate = |kind: &str, summary: String| runner.wait_for_confirm(kind, &summary);
 
     match call.name.as_str() {
         "point" => {
-            let (x, y) = (num("x")?, num("y")?);
-            runner.point(x as i32, y as i32).map(|_| "ok".to_string())
+            let (x, y) = place(&args, screens, "x", "y")?;
+            runner.point(x, y).map(ok)
         }
         "click" => {
-            let (x, y) = (num("x")?, num("y")?);
-            let button = parse_button(&args)?;
-            runner.click(x as i32, y as i32, button).map(|_| "ok".to_string())
+            let (x, y) = place(&args, screens, "x", "y")?;
+            runner.click(x, y, parse_button(&args)?).map(ok)
         }
-        "type" => {
-            let t = text("text")?;
-            runner.type_text(&t).map(|_| "ok".to_string())
+        "double_click" => {
+            let (x, y) = place(&args, screens, "x", "y")?;
+            runner.double_click(x, y, Button::Left).map(ok)
+        }
+        "drag" => {
+            let from = place(&args, screens, "x", "y")?;
+            let to = place(&args, screens, "to_x", "to_y")?;
+            runner.drag(from, to, parse_button(&args)?).map(ok)
         }
         "scroll" => {
-            let amount = num("amount")?;
-            runner.scroll(amount as i32).map(|_| "ok".to_string())
+            let amount = int(&args, "amount")?;
+            let amount = i32::try_from(amount).map_err(|_| "amount is out of range")?.clamp(-50, 50);
+            if args.get("monitor").is_some() {
+                let (x, y) = place(&args, screens, "x", "y")?;
+                runner.point(x, y)?;
+            }
+            runner.scroll(amount).map(ok)
+        }
+        "type" => runner.type_text(&text(&args, "text")?).map(ok),
+        "key" => {
+            let keys = parse_keys(&text(&args, "keys")?)?;
+            runner.chord(&keys).map(ok)
+        }
+        "draw" => {
+            let kind = match text(&args, "shape")?.as_str() {
+                "ring" => MarkKind::Ring,
+                "box" => MarkKind::Box,
+                "arrow" => MarkKind::Arrow,
+                other => return Err(format!("unknown shape {other:?}")),
+            };
+            let at = place(&args, screens, "x", "y")?;
+            let to = match kind {
+                MarkKind::Ring => None,
+                _ => Some(place(&args, screens, "to_x", "to_y")?),
+            };
+            let label = args.get("label").and_then(|v| v.as_str()).map(str::to_string);
+            runner.draw(Mark { kind, at, to, label }).map(ok)
         }
         "run_command" => {
-            let command = text("command")?;
+            let command = text(&args, "command")?;
             gate("run_command", format!("run {command}"))?;
-            let cwd = args
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .map(std::path::PathBuf::from);
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
             let timeout_s = args
                 .get("timeout_s")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_TIMEOUT_S)
                 .min(MAX_TIMEOUT_S);
-            match tools.run_command(&command, cwd.as_deref(), timeout_s) {
-                Ok(out) => {
-                    if out.timed_out {
-                        Err(format!("command timed out after {timeout_s}s"))
-                    } else {
-                        let mut s = format!("exit: {:?}\n", out.code);
-                        if !out.stdout.trim().is_empty() {
-                            s += &format!("stdout:\n{}\n", out.stdout);
-                        }
-                        if !out.stderr.trim().is_empty() {
-                            s += &format!("stderr:\n{}\n", out.stderr);
-                        }
-                        Ok(cap(s))
-                    }
-                }
-                Err(e) => Err(e),
+            let out = tools.run_command(&command, cwd.as_deref(), timeout_s)?;
+            if out.timed_out {
+                return Err(format!("command timed out after {timeout_s}s"));
             }
+            let mut s = format!("exit: {:?}\n", out.code);
+            if !out.stdout.trim().is_empty() {
+                s += &format!("stdout:\n{}\n", out.stdout);
+            }
+            if !out.stderr.trim().is_empty() {
+                s += &format!("stderr:\n{}\n", out.stderr);
+            }
+            Ok(cap(s))
         }
         "open_app" => {
-            let name = text("name")?;
+            let name = text(&args, "name")?;
             gate("open_app", format!("open {name}"))?;
-            tools.open_app(&name).map(|_| "ok".to_string())
+            tools.open_app(&name).map(ok)
         }
         "open_url" => {
-            let url = text("url")?;
+            let url = text(&args, "url")?;
             gate("open_url", format!("open {url}"))?;
-            tools.open_url(&url).map(|_| "ok".to_string())
+            tools.open_url(&url).map(ok)
         }
-        "read_file" => {
-            let path = text("path")?;
-            tools.read_file(Path::new(&path)).map(cap)
-        }
+        "read_file" => tools.read_file(Path::new(&text(&args, "path")?)).map(cap),
         "write_file" => {
-            let (path, content) = (text("path")?, text("content")?);
+            let (path, content) = (text(&args, "path")?, text(&args, "content")?);
             gate("write_file", format!("write {path}"))?;
-            tools
-                .write_file(Path::new(&path), &content)
-                .map(|_| "ok".to_string())
+            tools.write_file(Path::new(&path), &content).map(ok)
         }
         other => Err(format!("unknown tool: {other}")),
     }
@@ -256,7 +344,7 @@ fn execute_inner(
 mod tests {
     use super::*;
     use lh_act::actions::Mode;
-    use lh_act::input::RecordingBackend;
+    use lh_act::input::{InputBackend, InputEvent, MouseEvent, RecordingBackend};
     use lh_act::safety::Safety;
     use lh_act::tools::{RecordingLauncher, Tools};
     use lh_log::Log;
@@ -273,19 +361,41 @@ mod tests {
         (runner, tools, backend)
     }
 
+    /// Ryan's box: the left monitor sent at 1280x720 (scale 1.5), the
+    /// primary sent at full size.
+    fn screens() -> Vec<Screen> {
+        let layout = lh_act::lh_perceive::monitors::ryan_box_layout();
+        vec![
+            Screen { monitor: *layout.get(0).unwrap(), w: 1280, h: 720 },
+            Screen { monitor: *layout.get(1).unwrap(), w: 3440, h: 1440 },
+        ]
+    }
+
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall { id: "c1".into(), name: name.into(), arguments: args.to_string() }
+    }
+
+    fn moves(backend: &RecordingBackend) -> Vec<(i32, i32)> {
+        backend
+            .recorded()
+            .into_iter()
+            .filter_map(|e| match e {
+                InputEvent::Mouse(MouseEvent::Move { x, y }) => Some((x, y)),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
     fn act_tools_dispatch_to_the_runner() {
         let (runner, tools, backend) = harness("act", Mode::Auto);
-        assert_eq!(execute_tool(&runner, &tools, &call("point", json!({"x": 10, "y": 20}))), "ok");
+        let s = screens();
+        assert_eq!(execute_tool(&runner, &tools, &s, &call("point", json!({"monitor": 1, "x": 10, "y": 20}))), "ok");
         assert_eq!(
-            execute_tool(&runner, &tools, &call("click", json!({"x": 1, "y": 2, "button": "right"}))),
+            execute_tool(&runner, &tools, &s, &call("click", json!({"monitor": 1, "x": 1, "y": 2, "button": "right"}))),
             "ok"
         );
-        assert_eq!(execute_tool(&runner, &tools, &call("type", json!({"text": "hi"}))), "ok");
+        assert_eq!(execute_tool(&runner, &tools, &s, &call("type", json!({"text": "hi"}))), "ok");
         assert_eq!(
             backend.names(),
             vec!["mouse_move", "mouse_move", "mouse_down", "mouse_up", "char", "char"]
@@ -293,15 +403,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-act"));
     }
 
+    /// Before, x and y went straight to the desktop: a point the model read
+    /// off a downscaled left-monitor screenshot landed on the primary.
+    #[test]
+    fn image_points_map_to_the_desktop_through_the_screenshot_they_came_from() {
+        let (runner, tools, backend) = harness("map", Mode::Auto);
+        let s = screens();
+        execute_tool(&runner, &tools, &s, &call("point", json!({"monitor": 0, "x": 640, "y": 360})));
+        execute_tool(&runner, &tools, &s, &call("point", json!({"monitor": 1, "x": 100, "y": 200})));
+        assert_eq!(moves(&backend), vec![(-960, 543), (100, 200)]);
+
+        let off = execute_tool(&runner, &tools, &s, &call("click", json!({"monitor": 0, "x": 1280, "y": 0})));
+        assert!(off.starts_with("error:") && off.contains("outside image"), "{off}");
+        let unsent = execute_tool(&runner, &tools, &s, &call("click", json!({"monitor": 2, "x": 1, "y": 1})));
+        assert!(unsent.contains("no screenshot of monitor 2") && unsent.contains("0, 1"), "{unsent}");
+        let missing = execute_tool(&runner, &tools, &s, &call("click", json!({"x": 1, "y": 1})));
+        assert!(missing.contains("monitor is missing"), "{missing}");
+        assert_eq!(moves(&backend).len(), 2, "nothing moved for the refused points");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-map"));
+    }
+
+    #[test]
+    fn key_double_click_drag_scroll_and_draw_tools() {
+        let (runner, tools, backend) = harness("more", Mode::Auto);
+        let s = screens();
+        assert_eq!(execute_tool(&runner, &tools, &s, &call("key", json!({"keys": "ctrl+shift+s"}))), "ok");
+        assert_eq!(
+            backend.recorded()[..3],
+            [
+                InputEvent::Key { vk: 0x11, down: true },
+                InputEvent::Key { vk: 0x10, down: true },
+                InputEvent::Key { vk: 0x53, down: true },
+            ]
+        );
+        let bad = execute_tool(&runner, &tools, &s, &call("key", json!({"keys": "ctrl+hyper"})));
+        assert!(bad.contains("unknown key"), "{bad}");
+        assert_eq!(execute_tool(&runner, &tools, &s, &call("double_click", json!({"monitor": 1, "x": 5, "y": 5}))), "ok");
+        assert_eq!(
+            execute_tool(&runner, &tools, &s, &call("drag", json!({"monitor": 1, "x": 0, "y": 0, "to_x": 40, "to_y": 40}))),
+            "ok"
+        );
+        assert_eq!(
+            execute_tool(&runner, &tools, &s, &call("scroll", json!({"amount": -3, "monitor": 1, "x": 9, "y": 9}))),
+            "ok"
+        );
+        let before = backend.recorded().len();
+        assert_eq!(
+            execute_tool(&runner, &tools, &s, &call("draw", json!({"shape": "box", "monitor": 1, "x": 1, "y": 1, "to_x": 50, "to_y": 50, "label": "this"}))),
+            "ok"
+        );
+        assert_eq!(backend.recorded().len(), before, "draw sends no input");
+        let box_without_corner = execute_tool(&runner, &tools, &s, &call("draw", json!({"shape": "box", "monitor": 1, "x": 1, "y": 1})));
+        assert!(box_without_corner.contains("to_x is missing"), "{box_without_corner}");
+        assert_eq!(*moves(&backend).last().unwrap(), (9, 9), "scroll moved over its point first");
+        assert!(backend.held().is_empty());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-more"));
+    }
+
+    #[test]
+    fn parse_keys_names_and_letters() {
+        assert_eq!(parse_keys("enter").unwrap(), vec![0x0D]);
+        assert_eq!(parse_keys("Ctrl + S").unwrap(), vec![0x11, 0x53]);
+        assert_eq!(parse_keys("alt+f4").unwrap(), vec![0x12, 0x73]);
+        assert_eq!(parse_keys("win+r").unwrap(), vec![0x5B, 0x52]);
+        assert!(parse_keys("f25").is_err());
+        assert!(parse_keys("ctrl+").is_err());
+    }
+
     #[test]
     fn errors_become_result_text_not_panics() {
         let (runner, tools, _backend) = harness("err", Mode::Auto);
-        let bad = execute_tool(&runner, &tools, &call("point", json!({"x": "ten"})));
-        assert!(bad.starts_with("error:"), "{bad}");
-        let unknown = execute_tool(&runner, &tools, &call("teleport", json!({})));
+        let s = screens();
+        let bad = execute_tool(&runner, &tools, &s, &call("point", json!({"monitor": 1, "x": "ten"})));
+        assert!(bad.starts_with("error:") && !bad.starts_with("error: error:"), "{bad}");
+        let unknown = execute_tool(&runner, &tools, &s, &call("teleport", json!({})));
         assert!(unknown.contains("unknown tool"), "{unknown}");
         let not_json = ToolCall { id: "c".into(), name: "point".into(), arguments: "{oops".into() };
-        assert!(execute_tool(&runner, &tools, &not_json).starts_with("error:"));
+        assert!(execute_tool(&runner, &tools, &s, &not_json).starts_with("error:"));
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-err"));
     }
 
@@ -323,7 +501,7 @@ mod tests {
         // No "yes" coming: the gate blocks until halt drops it, exactly like
         // a queued click in WS3.
         let handle = std::thread::spawn(move || {
-            execute_tool(&runner, &tools, &call("run_command", json!({"command": "echo hi"})))
+            execute_tool(&runner, &tools, &[], &call("run_command", json!({"command": "echo hi"})))
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         safety.halt("test").unwrap();

@@ -277,7 +277,7 @@ mod tests {
 #[cfg(windows)]
 mod window {
     use super::{ACCENT, Buffer, DRIVING_CAPTION, PENDING_COLOR};
-    use crate::actions::PendingAction;
+    use crate::actions::{Mark, MarkKind, PendingAction};
     use lh_perceive::monitors::Monitor;
     use std::sync::OnceLock;
 
@@ -335,6 +335,14 @@ mod window {
     pub struct Scene {
         pub driving: bool,
         pub pending: Option<PendingAction>,
+        pub pointer: Option<(i32, i32)>,
+        pub marks: Vec<Mark>,
+    }
+
+    impl Scene {
+        pub fn is_empty(&self) -> bool {
+            !self.driving && self.pending.is_none() && self.pointer.is_none() && self.marks.is_empty()
+        }
     }
 
     /// The overlay: a layered, click-through, topmost window over the whole
@@ -442,7 +450,7 @@ mod window {
         /// when there is nothing to show).
         pub fn render(&mut self, scene: &Scene) -> Result<(), String> {
             self.paint(scene);
-            if !scene.driving && scene.pending.is_none() {
+            if scene.is_empty() {
                 self.hide();
                 return Ok(());
             }
@@ -474,6 +482,33 @@ mod window {
                 }
                 self.caption(centre_x, caption_y, DRIVING_CAPTION, ACCENT);
                 caption_y += 48;
+            }
+            if let Some((x, y)) = scene.pointer {
+                let (lx, ly) = self.local(x, y);
+                super::ring(&mut self.buf, self.w, lx, ly, super::RING_RADIUS, super::RING_THICKNESS, ACCENT);
+            }
+            for mark in &scene.marks {
+                let (ax, ay) = self.local(mark.at.0, mark.at.1);
+                let (bx, by) = mark.to.map(|(x, y)| self.local(x, y)).unwrap_or((ax, ay));
+                let label_y = match mark.kind {
+                    MarkKind::Ring => {
+                        super::ring(&mut self.buf, self.w, ax, ay, super::RING_RADIUS, super::RING_THICKNESS, ACCENT);
+                        ay + super::RING_RADIUS + 8
+                    }
+                    MarkKind::Box => {
+                        let (x0, y0) = (ax.min(bx), ay.min(by));
+                        let (bw, bh) = ((ax - bx).abs().max(1), (ay - by).abs().max(1));
+                        super::rect_outline(&mut self.buf, self.w, self.h, x0, y0, bw, bh, super::BORDER_THICKNESS, ACCENT);
+                        y0 + bh + 8
+                    }
+                    MarkKind::Arrow => {
+                        super::arrow(&mut self.buf, self.w, ax, ay, bx, by, ACCENT);
+                        ay + 12
+                    }
+                };
+                if let Some(label) = &mark.label {
+                    self.caption(ax, label_y, &super::fit(label, 60), ACCENT);
+                }
             }
             if let Some(action) = &scene.pending {
                 if let Some((x, y)) = action.at {
@@ -600,7 +635,7 @@ pub use window::{Overlay, Scene};
 #[cfg(windows)]
 mod surface {
     use super::{Overlay, Scene};
-    use crate::actions::{PendingAction, Surface};
+    use crate::actions::{Mark, PendingAction, Surface};
     use lh_log::{Log, Stage};
     use serde_json::json;
     use std::sync::{Arc, mpsc};
@@ -609,7 +644,12 @@ mod surface {
     enum Cmd {
         Driving(bool),
         Pending(Option<PendingAction>),
+        Pointer(Option<(i32, i32)>),
+        Mark(Mark),
     }
+
+    /// Marks kept at once; the oldest goes first.
+    const MAX_MARKS: usize = 32;
 
     /// [`Surface`] backed by the overlay window. The window lives on its own
     /// thread, which pumps its messages and redraws on every change; this
@@ -649,6 +689,12 @@ mod surface {
         fn pending(&self, action: Option<&PendingAction>) {
             let _ = self.tx.send(Cmd::Pending(action.cloned()));
         }
+        fn pointer(&self, at: Option<(i32, i32)>) {
+            let _ = self.tx.send(Cmd::Pointer(at));
+        }
+        fn mark(&self, mark: &Mark) {
+            let _ = self.tx.send(Cmd::Mark(mark.clone()));
+        }
     }
 
     fn run(mut overlay: Overlay, rx: mpsc::Receiver<Cmd>, log: Arc<Log>) {
@@ -663,8 +709,22 @@ mod surface {
                 // Apply everything queued, then draw once.
                 for cmd in std::iter::once(cmd).chain(rx.try_iter()) {
                     match cmd {
-                        Cmd::Driving(on) => scene.driving = on,
+                        Cmd::Driving(on) => {
+                            scene.driving = on;
+                            if !on {
+                                // The task is over: its pointer and marks go too.
+                                scene.pointer = None;
+                                scene.marks.clear();
+                            }
+                        }
                         Cmd::Pending(action) => scene.pending = action,
+                        Cmd::Pointer(at) => scene.pointer = at,
+                        Cmd::Mark(mark) => {
+                            if scene.marks.len() == MAX_MARKS {
+                                scene.marks.remove(0);
+                            }
+                            scene.marks.push(mark);
+                        }
                     }
                 }
                 if let Err(e) = overlay.render(&scene) {
@@ -727,6 +787,7 @@ mod window_tests {
         let scene = Scene {
             driving: true,
             pending: Some(PendingAction { id: 1, kind: "click".into(), summary: "Left click".into(), at: Some(at) }),
+            ..Default::default()
         };
         overlay.render(&scene).expect("UpdateLayeredWindow takes our pixels");
 

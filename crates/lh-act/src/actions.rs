@@ -52,13 +52,46 @@ impl PendingAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    Ring,
+    Box,
+    Arrow,
+}
+
+impl MarkKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            MarkKind::Ring => "ring",
+            MarkKind::Box => "box",
+            MarkKind::Arrow => "arrow",
+        }
+    }
+}
+
+/// Something the model draws on the overlay to show the user (T3.1), in
+/// virtual-desktop pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub kind: MarkKind,
+    pub at: (i32, i32),
+    /// Box: the opposite corner. Arrow: the tip. Ring: unused.
+    pub to: Option<(i32, i32)>,
+    pub label: Option<String>,
+}
+
 /// Where the user sees what LiteHands is doing: the overlay in the app, a
 /// recorder in tests.
 pub trait Surface: Send + Sync {
-    /// The driving indicator: on while a task may send input.
+    /// The driving indicator: on while a task may send input. Off also
+    /// removes the pointer ring and the marks.
     fn driving(&self, on: bool);
     /// The action waiting for a yes, or `None` once it is answered or dropped.
     fn pending(&self, action: Option<&PendingAction>);
+    /// The pointer ring where the mouse was last sent.
+    fn pointer(&self, _at: Option<(i32, i32)>) {}
+    /// A mark the model drew; it stays until the task ends.
+    fn mark(&self, _mark: &Mark) {}
 }
 
 #[derive(Default)]
@@ -113,6 +146,12 @@ impl ActionRunner {
     fn show_pending(&self, action: Option<&PendingAction>) {
         if let Some(s) = self.surface.read().unwrap().as_ref() {
             s.pending(action);
+        }
+    }
+
+    fn with_surface(&self, f: impl FnOnce(&dyn Surface)) {
+        if let Some(s) = self.surface.read().unwrap().as_ref() {
+            f(s.as_ref());
         }
     }
 
@@ -228,7 +267,75 @@ impl ActionRunner {
         self.safety.act(|| {
             self.log_act(events::POINT, json!({ "x": x, "y": y }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))
+        })?;
+        self.with_surface(|s| s.pointer(Some((x, y))));
+        Ok(())
+    }
+
+    pub fn double_click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
+        self.approve("click", format!("{button:?} double click at {x}, {y}"), Some((x, y)))?;
+        self.safety.act(|| {
+            self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}"), "count": 2 }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))?;
+            for _ in 0..2 {
+                self.inject(InputEvent::Mouse(MouseEvent::Down { button }))?;
+                self.inject(InputEvent::Mouse(MouseEvent::Up { button }))?;
+            }
+            Ok(())
         })
+    }
+
+    /// Press at `from`, move to `to` in steps (apps need to see motion to
+    /// start a drag), release. Each step is its own gated action, so a halt
+    /// mid-drag stops it and the halt hook lets go of the button.
+    pub fn drag(&self, from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), String> {
+        const STEPS: i32 = 8;
+        self.approve(
+            "drag",
+            format!("{button:?} drag from {}, {} to {}, {}", from.0, from.1, to.0, to.1),
+            Some(from),
+        )?;
+        self.safety.act(|| {
+            self.log_act(
+                events::DRAG,
+                json!({ "x": from.0, "y": from.1, "to_x": to.0, "to_y": to.1, "button": format!("{button:?}") }),
+            )?;
+            self.inject(InputEvent::Mouse(MouseEvent::Move { x: from.0, y: from.1 }))?;
+            self.inject(InputEvent::Mouse(MouseEvent::Down { button }))
+        })?;
+        let rest = (|| -> Result<(), String> {
+            for i in 1..=STEPS {
+                std::thread::sleep(Duration::from_millis(15));
+                let x = from.0 + (to.0 - from.0) * i / STEPS;
+                let y = from.1 + (to.1 - from.1) * i / STEPS;
+                self.safety.act(|| self.inject(InputEvent::Mouse(MouseEvent::Move { x, y })))?;
+            }
+            self.safety.act(|| self.inject(InputEvent::Mouse(MouseEvent::Up { button })))
+        })();
+        if rest.is_err() && !self.safety.is_halted() {
+            // Never leave the button down; a halt's own hook does this too.
+            let _ = self.backend.release_held();
+        }
+        rest
+    }
+
+    /// Show the user something on the overlay. Touches no input, so it
+    /// never waits for a yes.
+    pub fn draw(&self, mark: Mark) -> Result<(), String> {
+        self.safety.act(|| {
+            self.log_act(
+                events::DRAW,
+                json!({
+                    "kind": mark.kind.name(),
+                    "x": mark.at.0,
+                    "y": mark.at.1,
+                    "to": mark.to.map(|(x, y)| json!({ "x": x, "y": y })),
+                    "label": mark.label,
+                }),
+            )
+        })?;
+        self.with_surface(|s| s.mark(&mark));
+        Ok(())
     }
 
     pub fn click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
@@ -379,6 +486,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-decline"));
     }
 
+    #[test]
+    fn double_click_drag_and_draw() {
+        let (runner, backend, log) = runner("more-actions", Mode::Auto);
+        let surface = Arc::new(RecordingSurface::default());
+        runner.set_surface(surface.clone());
+        runner.double_click(5, 6, Button::Left).unwrap();
+        assert_eq!(
+            backend.names(),
+            vec!["mouse_move", "mouse_down", "mouse_up", "mouse_down", "mouse_up"]
+        );
+        runner.drag((0, 0), (80, 40), Button::Left).unwrap();
+        let rec = backend.recorded();
+        assert_eq!(rec[5], InputEvent::Mouse(MouseEvent::Move { x: 0, y: 0 }));
+        assert_eq!(rec[6], InputEvent::Mouse(MouseEvent::Down { button: Button::Left }));
+        assert_eq!(rec[rec.len() - 2], InputEvent::Mouse(MouseEvent::Move { x: 80, y: 40 }), "ends at the target");
+        assert_eq!(rec[rec.len() - 1], InputEvent::Mouse(MouseEvent::Up { button: Button::Left }));
+        assert!(backend.held().is_empty());
+        let before = backend.recorded().len();
+        runner
+            .draw(Mark { kind: MarkKind::Arrow, at: (1, 2), to: Some((3, 4)), label: Some("here".into()) })
+            .unwrap();
+        runner.point(9, 9).unwrap();
+        assert_eq!(backend.recorded().len(), before + 1, "draw sends no input; point moves once");
+        assert_eq!(*surface.seen.lock().unwrap(), vec!["mark arrow here", "pointer 9,9"]);
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        for event in ["\"drag\"", "\"draw\"", "\"count\":2"] {
+            assert!(text.contains(event), "missing {event}");
+        }
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-more-actions"));
+    }
+
     #[derive(Default)]
     struct RecordingSurface {
         seen: Mutex<Vec<String>>,
@@ -394,6 +532,15 @@ mod tests {
                 None => "pending none".to_string(),
             };
             self.seen.lock().unwrap().push(line);
+        }
+        fn pointer(&self, at: Option<(i32, i32)>) {
+            if let Some((x, y)) = at {
+                self.seen.lock().unwrap().push(format!("pointer {x},{y}"));
+            }
+        }
+        fn mark(&self, mark: &Mark) {
+            let label = mark.label.clone().unwrap_or_default();
+            self.seen.lock().unwrap().push(format!("mark {} {label}", mark.kind.name()));
         }
     }
 

@@ -14,7 +14,8 @@ use lh_act::actions::{ActionRunner, Mode};
 use lh_act::input::{Button, InputBackend, InputEvent, MouseEvent, RecordingBackend};
 use lh_act::safety::Safety;
 use lh_act::tools::{RecordingLauncher, Tools};
-use lh_agent::agent::{AgentLoop, TaskInput, TaskOutcome};
+use lh_agent::agent::{AgentLoop, MAX_ROUNDS, ModelChoice, Shot, TaskInput, TaskOutcome};
+use lh_act::lh_perceive::monitors::Monitor;
 use lh_log::Log;
 use litetui_backends::backend::Backend;
 use litetui_backends::event::{Caps, Event, StopReason, ToolCallDelta, TurnId};
@@ -106,6 +107,12 @@ impl InputBackend for HaltAfterClick {
     }
 }
 
+/// A 100x100 monitor sent at full size: image pixels are desktop pixels.
+fn identity_shot() -> Shot {
+    let monitor = Monitor { id: 0, left: 0, top: 0, width: 100, height: 100, primary: true, scale: 1.0 };
+    Shot { monitor, w: 100, h: 100, png: b"PNG0".to_vec() }
+}
+
 fn tool_call(index: usize, id: &str, name: &str, args_json: &str) -> Event {
     Event::ToolCall(ToolCallDelta {
         index,
@@ -132,10 +139,15 @@ struct Harness {
     log_path: std::path::PathBuf,
 }
 
-fn harness(
+fn harness(tag: &str, primary: Arc<ScriptedBackend>, mode: Mode) -> Harness {
+    harness_with(tag, primary, mode, |l| l)
+}
+
+fn harness_with(
     tag: &str,
     primary: Arc<ScriptedBackend>,
     mode: Mode,
+    configure: impl FnOnce(AgentLoop) -> AgentLoop,
 ) -> Harness {
     let dir = std::env::temp_dir().join(format!("lh-agent-loop-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -165,9 +177,10 @@ fn harness(
         tools,
         safety.clone(),
         log,
-        "mock-model".into(),
+        "mock-model",
     )
     .unwrap();
+    let loop_ = configure(loop_);
     Harness { loop_, runner, input_backend, safety, log_dir: dir, log_path }
 }
 
@@ -179,7 +192,7 @@ impl Harness {
         TaskInput {
             task_id: "t-loop".into(),
             transcript: transcript.into(),
-            images: vec![],
+            shots: vec![identity_shot()],
             system: None,
         }
     }
@@ -198,7 +211,7 @@ fn tool_call_is_executed_and_result_fed_back() {
         "primary",
         vec![
             vec![
-                tool_call(0, "c1", "point", r#"{"x": 10, "y": 20}"#),
+                tool_call(0, "c1", "point", r#"{"monitor": 0, "x": 10, "y": 20}"#),
                 turn_end(StopReason::ToolUse),
             ],
             vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
@@ -232,7 +245,8 @@ fn tool_call_is_executed_and_result_fed_back() {
     let text = h.log_text();
     assert!(text.contains("task_start"), "task_start logged");
     assert!(text.contains("task_end"), "task_end logged");
-    assert!(text.contains("completed"), "outcome logged: {text}");
+    assert!(text.contains("\"outcome\":\"pass\""), "outcome in the schema's words: {text}");
+    assert!(text.contains("\"turn_end\"") && text.contains("\"text\":\"done\""), "the answer is on turn_end: {text}");
     h.cleanup();
 }
 
@@ -242,7 +256,7 @@ fn confirm_mode_blocks_until_confirmed() {
         "primary",
         vec![
             vec![
-                tool_call(0, "c1", "click", r#"{"x": 5, "y": 6}"#),
+                tool_call(0, "c1", "click", r#"{"monitor": 0, "x": 5, "y": 6}"#),
                 turn_end(StopReason::ToolUse),
             ],
             vec![Event::TextDelta { text: "clicked".into() }, turn_end(StopReason::EndTurn)],
@@ -286,8 +300,8 @@ fn halt_mid_loop_stops_tool_execution() {
         "primary",
         vec![
             vec![
-                tool_call(0, "c1", "click", r#"{"x": 1, "y": 1}"#),
-                tool_call(1, "c2", "click", r#"{"x": 2, "y": 2}"#),
+                tool_call(0, "c1", "click", r#"{"monitor": 0, "x": 1, "y": 1}"#),
+                tool_call(1, "c2", "click", r#"{"monitor": 0, "x": 2, "y": 2}"#),
                 tool_call(2, "c3", "write_file", &write_args),
                 turn_end(StopReason::ToolUse),
             ],
@@ -309,7 +323,7 @@ fn halt_mid_loop_stops_tool_execution() {
         tools,
         safety.clone(),
         log.clone(),
-        "mock".into(),
+        "mock",
     )
     .unwrap();
 
@@ -317,7 +331,7 @@ fn halt_mid_loop_stops_tool_execution() {
         .run_task(TaskInput {
             task_id: "t-halt".into(),
             transcript: "click twice".into(),
-            images: vec![],
+            shots: vec![identity_shot()],
             system: None,
         })
         .unwrap();
@@ -372,6 +386,130 @@ fn halt_does_not_wait_for_a_silent_model() {
     assert!(waited < Duration::from_millis(500), "the task outlived the halt by {waited:?}");
     assert_eq!(primary.cancelled.lock().unwrap().len(), 1, "the backend was told");
     h.cleanup();
+}
+
+fn moves(backend: &RecordingBackend) -> Vec<(i32, i32)> {
+    backend
+        .recorded()
+        .into_iter()
+        .filter_map(|e| match e {
+            InputEvent::Mouse(MouseEvent::Move { x, y }) => Some((x, y)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn image_count(message: &litetui_backends::request::Message) -> usize {
+    message
+        .content
+        .iter()
+        .filter(|p| matches!(p, litetui_backends::request::ContentPart::ImageUrl { .. }))
+        .count()
+}
+
+/// After a round of tools the model gets new screenshots, older ones leave
+/// the history, and its next points are read against the NEW screenshots.
+#[test]
+fn each_round_brings_fresh_screens_and_points_follow_them() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![tool_call(0, "c1", "point", r#"{"monitor": 0, "x": 10, "y": 20}"#), turn_end(StopReason::ToolUse)],
+            vec![tool_call(0, "c2", "point", r#"{"monitor": 0, "x": 10, "y": 10}"#), turn_end(StopReason::ToolUse)],
+            vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let captures = Arc::new(Mutex::new(0usize));
+    let counter = captures.clone();
+    // The fresh capture comes back at half size: image px x2 = desktop px.
+    let screens: lh_agent::agent::Screens = Arc::new(move || {
+        *counter.lock().unwrap() += 1;
+        let monitor = Monitor { id: 0, left: 0, top: 0, width: 100, height: 100, primary: true, scale: 1.0 };
+        Ok(vec![Shot { monitor, w: 50, h: 50, png: b"PNG1".to_vec() }])
+    });
+    let h = harness_with("fresh", primary, Mode::Auto, |l| l.with_screens(screens));
+    let outcome = h.loop_.run_task(h.input("point twice")).unwrap();
+    assert_eq!(outcome, TaskOutcome::Completed { text: "done".into() });
+    assert_eq!(moves(&h.input_backend), vec![(10, 20), (20, 20)], "second point read on the half-size shot");
+    assert_eq!(*captures.lock().unwrap(), 2, "one capture per round");
+
+    let reqs = received.lock().unwrap();
+    let last = &reqs[2].messages;
+    let images: usize = last.iter().map(image_count).sum();
+    assert_eq!(images, 1, "only the newest screenshot stays in the history");
+    let newest = last.last().unwrap();
+    assert_eq!(newest.role, Role::User);
+    assert_eq!(image_count(newest), 1);
+    let describes = newest.content.iter().any(|p| p.to_text().is_some_and(|t| t.contains("sent image 50x50")));
+    assert!(describes, "the fresh screenshot names its monitor and size");
+    h.cleanup();
+}
+
+#[test]
+fn a_task_stops_after_max_rounds() {
+    let scripts = (0..=MAX_ROUNDS)
+        .map(|i| vec![tool_call(0, &format!("c{i}"), "point", r#"{"monitor": 0, "x": 1, "y": 1}"#), turn_end(StopReason::ToolUse)])
+        .collect();
+    let h = harness("rounds", ScriptedBackend::new("primary", scripts), Mode::Auto);
+    match h.loop_.run_task(h.input("never ends")).unwrap() {
+        TaskOutcome::Failed { reason } => assert!(reason.contains("rounds"), "{reason}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(h.input_backend.recorded().len(), MAX_ROUNDS);
+    assert!(h.log_text().contains("\"outcome\":\"fail\""));
+    h.cleanup();
+}
+
+#[test]
+fn cloud_endpoints_are_logged_per_request_and_a_dead_server_fails_the_task() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![vec![Event::TextDelta { text: "hi".into() }, turn_end(StopReason::EndTurn)]],
+    );
+    let h = harness_with("cloud", primary, Mode::Auto, |l| {
+        l.with_cloud_endpoints(Some("https://api.example.test/v1".into()), None)
+    });
+    h.loop_.run_task(h.input("hello")).unwrap();
+    let text = h.log_text();
+    assert_eq!(text.matches("\"stage\":\"cloud\"").count(), 1, "one cloud line per request: {text}");
+    h.cleanup();
+
+    // ModelChoice::Served with nothing listening: the task fails at once and
+    // the backend is never asked.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let primary = ScriptedBackend::new("primary", vec![]);
+    let received = primary.received.clone();
+    let dir = std::env::temp_dir().join("lh-agent-loop-served");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = Arc::new(Log::open_at("served", &dir).unwrap());
+    let safety = Safety::new(log.clone(), None);
+    let runner = ActionRunner::new(Arc::new(RecordingBackend::new()), safety.clone(), log.clone(), None, Mode::Auto);
+    let tools = Tools::new(log.clone(), safety.clone(), None, Arc::new(RecordingLauncher::new()));
+    let loop_ = AgentLoop::new(
+        primary,
+        None,
+        false,
+        runner,
+        tools,
+        safety,
+        log,
+        ModelChoice::Served { base_url: format!("http://127.0.0.1:{closed}") },
+    )
+    .unwrap();
+    let outcome = loop_
+        .run_task(TaskInput { task_id: "t".into(), transcript: "go".into(), shots: vec![], system: None })
+        .unwrap();
+    match outcome {
+        TaskOutcome::Failed { reason } => assert!(reason.contains("does not answer"), "{reason}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(received.lock().unwrap().is_empty(), "no request without a model id");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[derive(Default)]
@@ -471,14 +609,14 @@ fn one_task_at_a_time() {
         Arc::new(RecordingLauncher::new()),
     );
     let shared = Arc::new(
-        AgentLoop::new(primary, None, false, runner, tools, safety, log, "mock".into()).unwrap(),
+        AgentLoop::new(primary, None, false, runner, tools, safety, log, "mock").unwrap(),
     );
     let first_loop = shared.clone();
     let handle = std::thread::spawn(move || {
         first_loop.run_task(TaskInput {
             task_id: "t1".into(),
             transcript: "go".into(),
-            images: vec![],
+            shots: vec![identity_shot()],
             system: None,
         })
     });
@@ -490,7 +628,7 @@ fn one_task_at_a_time() {
     let second = shared.run_task(TaskInput {
         task_id: "t2".into(),
         transcript: "second".into(),
-        images: vec![],
+        shots: vec![identity_shot()],
         system: None,
     });
     assert!(second.is_err(), "second task refused while busy");
@@ -567,13 +705,13 @@ fn hard_step_switch_routes_to_the_escalation_backend() {
         tools,
         safety,
         log,
-        "mock".into(),
+        "mock",
     )
     .unwrap();
     let input = TaskInput {
         task_id: "t-esc".into(),
         transcript: "go".into(),
-        images: vec![],
+        shots: vec![identity_shot()],
         system: None,
     };
     let outcome = loop_.run_task(input).unwrap();

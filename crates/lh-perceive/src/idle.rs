@@ -78,7 +78,7 @@ impl IdleTracker {
 }
 
 /// Downscale to long side [`LONG_SIDE`] (never upscale) and encode PNG.
-fn downscale_png(monitor: &Monitor, rgba: &[u8]) -> Result<IdleFrame, String> {
+pub fn downscale_png(monitor: &Monitor, rgba: &[u8]) -> Result<IdleFrame, String> {
     use image::imageops::{FilterType, resize};
     let img = image::RgbaImage::from_raw(monitor.width, monitor.height, rgba.to_vec())
         .ok_or_else(|| format!("image dims overflow monitor {}x{}", monitor.width, monitor.height))?;
