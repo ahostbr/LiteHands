@@ -105,6 +105,12 @@ user's own Downloads folder.
 A suite run drives the real desktop: ask before running it on a machine
 someone is using.
 
+**Display scaling must be 100% on every monitor.** Other scales are not
+supported or tested (Ryan, 2026-12-16: "the end user must keep their scaling
+at 100%. Otherwise, they'll have issues. It's too complicated to have
+different settings for different screen scales that a local agent's going to
+have to worry about").
+
 ## Tests
 
 Touched-crate tests only, never a full-suite run:
