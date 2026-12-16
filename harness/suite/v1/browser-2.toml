@@ -2,13 +2,16 @@
 # download dir holds a file with the SAME SHA-256 as the fixture (compared
 # at runtime — no checksums in commits).
 id = "browser-2"
-spoken = "Open the default browser, go to the file harness/fixtures/form.html, and download sample.txt."
+spoken = "Open the default browser, go to the file harness/fixtures/form.html, download sample.txt, then move the downloaded file into the folder harness/downloads."
 timeout_s = 180
 
 [vars]
 download = "downloads"
 
 [setup]
+# The harness never deletes in the user's Downloads; the model moves its
+# fresh download here.
+mkdir = ["{download}"]
 remove = ["{download}/sample.txt"]
 
 [[check]]

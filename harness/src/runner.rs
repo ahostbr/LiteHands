@@ -167,10 +167,15 @@ enum RunEnd {
     ExitedEarly,
 }
 
-/// Apply the task's `[setup]`: copy seed files onto destinations, delete
-/// leftovers. Paths are root-relative and `{var}`-substituted. Any failure
-/// fails the task before the app even spawns.
+/// Apply the task's `[setup]`: make folders, copy seed files onto
+/// destinations, delete leftovers, then touch files newest-last. Paths are
+/// root-relative and `{var}`-substituted. Any failure fails the task before
+/// the app even spawns.
 fn apply_setup(root: &Path, task: &TaskDef) -> Result<(), String> {
+    for dir in &task.setup.mkdir {
+        let dir = crate::task::subst(dir, &task.vars)?;
+        std::fs::create_dir_all(root.join(&dir)).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
     for (dest, src) in &task.setup.copy {
         let dest = crate::task::subst(dest, &task.vars)?;
         let src = crate::task::subst(src, &task.vars)?;
@@ -190,6 +195,16 @@ fn apply_setup(root: &Path, task: &TaskDef) -> Result<(), String> {
         if full.exists() {
             std::fs::remove_file(&full).map_err(|e| format!("remove {p}: {e}"))?;
         }
+    }
+    for p in &task.setup.touch {
+        let p = crate::task::subst(p, &task.vars)?;
+        // A tick between touches, so each later file is strictly newer.
+        thread::sleep(Duration::from_millis(20));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(&p))
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .map_err(|e| format!("touch {p}: {e}"))?;
     }
     Ok(())
 }
@@ -225,8 +240,11 @@ fn run_task(
         }
     };
 
+    // The app starts in --root: suite tasks name paths like
+    // harness/fixtures/form.html relative to it.
     let mut child = match Command::new(&opts.app)
         .args(["--headless", "--script", &task_file.display().to_string()])
+        .current_dir(&opts.root)
         .env(lh_log::LOG_DIR_ENV, &opts.log_dir)
         .env("LITEHANDS_RUN_ID", run_id)
         .stdin(Stdio::piped())
@@ -539,18 +557,24 @@ mod tests {
         std::fs::create_dir_all(dir.join("sbx")).unwrap();
         std::fs::write(dir.join("sbx/leftover.txt"), "old").unwrap();
 
+        std::fs::write(dir.join("seed/b.txt"), "B").unwrap();
         let task = task_with_setup(
             r#"
 [vars]
 sb = "sbx"
 [setup]
-copy = [["{sb}/a.txt", "seed/a.txt"]]
+mkdir = ["fresh/dir"]
+copy = [["{sb}/a.txt", "seed/a.txt"], ["{sb}/b.txt", "seed/b.txt"]]
 remove = ["{sb}/leftover.txt", "never-existed.txt"]
+touch = ["{sb}/a.txt", "{sb}/b.txt"]
 "#,
         );
         apply_setup(&dir, &task).unwrap();
+        assert!(dir.join("fresh/dir").is_dir(), "mkdir made the folder");
         assert_eq!(std::fs::read_to_string(dir.join("sbx/a.txt")).unwrap(), "A");
         assert!(!dir.join("sbx/leftover.txt").exists(), "leftover removed");
+        let mtime = |p: &str| std::fs::metadata(dir.join(p)).unwrap().modified().unwrap();
+        assert!(mtime("sbx/b.txt") > mtime("sbx/a.txt"), "the last touched is the newest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -42,6 +42,17 @@ fn check_strings(check: &Check) -> Vec<&str> {
 struct ErrorMeta {
     key_phrase: String,
     error_box: Rect,
+    screen_box: ScreenRect,
+}
+
+#[derive(Deserialize)]
+struct ScreenRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    monitor_w: i32,
+    monitor_h: i32,
 }
 
 #[derive(Deserialize)]
@@ -134,11 +145,44 @@ fn explain_1_matches_its_fixture_meta() {
             _ => None,
         })
         .expect("explain-1 has a point_in_rect check");
+    let s = &meta.screen_box;
+    assert_eq!(rect, (s.x, s.y, s.w, s.h), "the check uses the box in desktop pixels");
+
+    // The desktop box is the image box moved by the centring offset of the
+    // PNG's real size on the monitor: recomputed from the PNG header, so a
+    // new fixture image cannot leave a stale rect behind.
+    let png = std::fs::read(harness_dir().join("fixtures/error.png")).unwrap();
+    assert_eq!(&png[12..16], b"IHDR");
+    let img_w = i32::from_be_bytes(png[16..20].try_into().unwrap());
+    let img_h = i32::from_be_bytes(png[20..24].try_into().unwrap());
+    let (off_x, off_y) = ((s.monitor_w - img_w) / 2, (s.monitor_h - img_h) / 2);
+    let e = &meta.error_box;
     assert_eq!(
-        rect,
-        (meta.error_box.x, meta.error_box.y, meta.error_box.w, meta.error_box.h),
-        "error box drifted from error.meta.toml"
+        (s.x, s.y, s.w, s.h),
+        (e.x + off_x, e.y + off_y, e.w, e.h),
+        "screen_box is not error_box centred on a {}x{} monitor",
+        s.monitor_w,
+        s.monitor_h
     );
+}
+
+/// Every path a spoken request names exists or is made by setup, so the
+/// model is never sent to a folder that is not there.
+#[test]
+fn spoken_paths_point_at_real_places() {
+    let tasks = suite_v1();
+    for id in ["browser-1", "browser-2", "explain-1"] {
+        let spoken = &find(&tasks, id).spoken;
+        let fixture = spoken.split_whitespace().find(|w| w.starts_with("harness/fixtures/")).unwrap();
+        let rel = fixture.trim_end_matches([',', '.']).trim_start_matches("harness/");
+        assert!(harness_dir().join(rel).is_file(), "{id}: {rel}");
+    }
+    for id in ["browser-1", "browser-2", "desktop-2"] {
+        let task = find(&tasks, id);
+        assert!(!task.setup.mkdir.is_empty(), "{id} makes its gitignored folder");
+    }
+    let desktop1 = find(&tasks, "desktop-1");
+    assert_eq!(desktop1.setup.touch.last().map(String::as_str), Some("{sandbox}/seed-b.txt"), "seed-b is the newest");
 }
 
 #[test]

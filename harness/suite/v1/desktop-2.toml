@@ -1,12 +1,14 @@
 # desktop-2: type a sentence in Notepad and save it; pass on content match.
 id = "desktop-2"
-spoken = "In Notepad, type the sentence LiteHands works offline and save it to the file sandbox/note.txt."
+spoken = "In Notepad, type the sentence LiteHands works offline and save it to the file harness/sandbox/note.txt."
 timeout_s = 180
 
 [vars]
 sandbox = "sandbox"
 
 [setup]
+# sandbox/ is gitignored: on a fresh clone it does not exist yet.
+mkdir = ["{sandbox}"]
 remove = ["{sandbox}/note.txt"]
 
 [[check]]

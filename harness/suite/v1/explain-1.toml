@@ -2,8 +2,11 @@
 # BOTH the key phrase in the answer AND a point event inside the error box —
 # the model's words alone never decide (sub-ws1-harness.md). Phrase and rect
 # are canonical in fixtures/error.meta.toml; the suite test cross-checks.
+# The rect is in DESKTOP pixels (act/point is logged in them): the error box
+# as a browser shows the 1280x800 image at natural size, centred, fullscreen
+# on the 3440x1440 primary at 100% scaling (error.meta.toml [screen_box]).
 id = "explain-1"
-spoken = "Open the file harness/fixtures/error.png fullscreen and answer: why is this erroring? Point at what is wrong."
+spoken = "Open the file harness/fixtures/error.png in the default browser, make the browser fullscreen on the main monitor with F11, and answer: why is this erroring? Point at what is wrong."
 timeout_s = 180
 
 [[check]]
@@ -12,7 +15,7 @@ text = "Registration failed"
 
 [[check]]
 kind = "point_in_rect"
-x = 440
-y = 300
+x = 1520
+y = 620
 w = 400
 h = 200

@@ -1,51 +1,133 @@
 # LiteHands
 
 Local, open-source screen + voice computer-use (T1466). The offline answer to
-Skydive: screenshots/video of the monitors to a local VLM, point/click/type and
-command actions, voice in the loop.
+Skydive: screenshots of every monitor go to a local vision model (Basalt on
+`127.0.0.1:8091` by default), which points, clicks, types and runs commands
+while you talk to it.
 
 **This repo is LOCAL ONLY.** No public GitHub repository exists until Ryan says
-so (T1466 decision D1). Do not push.
+so (T1466 decision D1). Do not push. Everything here is UNVERIFIED until Ryan
+has tried it.
 
-## Layout (phase 1, as landed by WS1)
+## Layout
 
-- `crates/lh-log` — the event log: one JSON line per event to
-  `%LOCALAPPDATA%\LiteHands\logs\<date>.jsonl`. WS2-5 emit to this schema.
-- `harness/` — headless task-suite runner (`harness run --suite v1`), suite v1
-  task definitions (`harness/suite/v1/*.toml`), fixtures (`harness/fixtures/`,
-  including the reproducible `make-error-png.ps1`), `baseline.toml`, receipts
-  (`harness/receipts/`, gitignored). `sandbox/` and `downloads/` are runtime
-  dirs restored by each task's `[setup]` before spawn, so `--repeat` runs stay
-  honest. `stub_app` is the test stand-in for the real `litehands` binary
-  (WS5): same app contract, behavior selected by `STUB_MODE`. Task path
-  fields (`check`, `setup`) are relative to `harness/` and accept `{var}`
-  tokens from the task's `[vars]`.
+- `crates/lh-log`: the event log, one JSON line per event in
+  `%LOCALAPPDATA%\LiteHands\logs\<date>.jsonl` (or `$LITEHANDS_LOG_DIR`).
+- `crates/lh-perceive`: monitor list in virtual-desktop pixels, GDI capture,
+  screenshots downscaled to long side 1280, the image↔desktop point mapping.
+- `crates/lh-act`: input (SendInput over the whole virtual desktop), the
+  safety gate and halt, the Shift+Esc panic key, Auto/Confirm, tools
+  (commands, apps, URLs, files), the overlay (driving border, pointer ring,
+  marks, the action waiting for a yes).
+- `crates/lh-voice`: mic capture (any device format, converted to 16 kHz
+  mono), VAD, STT, TTS (LiteSuite's Voice API, SAPI otherwise), barge-in,
+  spoken stop / resume / yes / no.
+- `crates/lh-agent`: the agent loop, backends (via `litetui-backends`), the
+  tool set, the control API.
+- `app/`: the Tauri app (window, tray, web UI in plain TS + CSS) and
+  `--headless` / `--script` modes.
+- `harness/`: the headless task-suite runner, suite v1, fixtures, baseline.
 
-Later workstreams add `crates/lh-perceive`, `crates/lh-act`, `crates/lh-voice`,
-`crates/lh-agent`, and `app/` (Tauri). They are deliberately NOT scaffolded here
-yet — no speculative crates.
+The model-backend crate `litetui-backends` is a path dependency on the WS0
+worktree (`C:\Projects\.scratch\T1466-ws0`, branch `t1466/ws0-backends`, not
+merged), see the root `Cargo.toml`.
 
-The model-backend crate (`litetui-backends`) lives in the LiteTUI Rust port and
-is wired as a workspace path dependency (see root `Cargo.toml`); no WS1 crate
-consumes it yet.
+## Running
+
+```
+cargo build -p litehands-app
+target\debug\litehands-app.exe              # window + tray (dark theme)
+target\debug\litehands-app.exe --hosted     # tray only; LiteSuite hosts the UI
+target\debug\litehands-app.exe --headless   # control API only
+```
+
+Settings live in `%LOCALAPPDATA%\LiteHands\settings.json`. With the default
+backend (`basalt`) and no `model` set, LiteHands asks Basalt which model it
+has loaded (`GET /v1/models`) at the start of each task. Every other backend
+needs a `model`: LM Studio-style servers list models they have not loaded,
+and naming one loads it.
+
+LiteHands never starts, stops or loads a model.
+
+### Stopping it
+
+- **Shift+Esc** (either Shift) halts everything: the action in progress
+  finishes or is refused, held keys and buttons are released, the model's
+  turn is dropped, running commands are killed with their whole process
+  tree, the indicator goes away and it says "Stopped".
+- Saying or typing **stop** alone does the same; so do the tray's Halt and
+  `POST /halt`.
+- A halt lasts until an explicit **resume**: say or type it, click Resume
+  (the Halt button while halted, or the tray), or `POST /resume`. Tasks are
+  refused while halted.
+
+### Confirm mode
+
+`Act: Confirm` shows each action (amber ring + caption on the screen, a bar
+in the window) and waits. Answer with **yes** / **no** (said or typed alone),
+the Yes/No buttons, Enter in an empty chat box, or `POST /confirm
+{"yes": true, "id": n}`. A yes given while nothing waits is refused, never
+kept for the next action.
+
+## Control API
+
+`127.0.0.1:7480`, bearer token in `%LOCALAPPDATA%\LiteHands\token`.
+
+| Route | |
+|---|---|
+| `POST /task {"transcript"}` | start a task; 409 while halted or busy |
+| `POST /halt`, `POST /resume` | stop / end a halt (409 while the halted task is ending) |
+| `POST /confirm {"yes", "id"?}` | answer the waiting action; 409 when none waits |
+| `POST /mode {"listen"?, "act"?, "backend"?, "base_url"?, "model"?, "hard_step_claude"?}` | change modes |
+| `GET /state` | halted, modes, monitors, the waiting action |
+| `GET /frame/<monitor>` | the latest screenshot (PNG) |
+| `GET /events` | live SSE tail of the log |
+
+## The harness (Phase 3)
+
+```
+cargo build -p litehands-app -p harness
+target\debug\harness.exe run --suite v1 --app target\debug\litehands-app.exe --repeat 3
+target\debug\harness.exe run --suite v1 --app target\debug\litehands-app.exe --break panic
+```
+
+The runner starts the app from `--root` as `--headless --script <task.toml>`.
+The app logs `speech_end` at injection, runs the task to its `task_end`, and
+exits; a `panic` line on stdin halts it. Task paths (`check`, `setup`) are
+relative to `harness/` and take `{var}` tokens; `setup` can `mkdir`, `copy`,
+`remove` and `touch` (newest last), so `--repeat` runs start the same.
+Outcomes are checked on disk or by geometry, never from the model's words
+alone. explain-1's box is in desktop pixels for a 3440x1440 primary at 100%
+scaling (`harness/fixtures/error.meta.toml`). The browser tasks ask the model
+to move its download into `harness/downloads`; the harness never touches the
+user's own Downloads folder.
+
+A suite run drives the real desktop: ask before running it on a machine
+someone is using.
 
 ## Tests
 
+Touched-crate tests only, never a full-suite run:
+
 ```
-cargo test -p lh-log -p harness
+cargo test -p lh-act --lib
+cargo test -p lh-agent
+cargo test -p litehands-app
 ```
 
-Touched-crate tests only during development; never a full-suite run.
+Gated tests that touch the real desktop run only with their variable set:
+`LITEACT_HOTKEY_TEST=1` (the real keyboard hook) and `LITEACT_OVERLAY_TEST=1`
+(opens the overlay window).
 
 ## Rules
 
-- No model engine is started, stopped, or loaded by harness code or tests.
-- No keys, tokens, or machine-absolute paths in committed files.
-- Suite outcomes are checked on disk or by geometry — never from the model's
-  own words alone (sub-ws1-harness.md).
-- Every capture a test or example makes is DELETED at its end, no exceptions
-  (Sentinel ruling 2026-12-15). `grab_all` waits for Enter so a human can look
-  during the run, then deletes.
+- No model engine is started, stopped or loaded by any code or test.
+- No test opens the mic, plays sound, sends real input or opens a window
+  unless gated as above.
+- No keys, tokens or machine-absolute paths in committed files.
+- Every capture a test or example makes is DELETED at its end (Sentinel
+  ruling 2026-12-15).
 - Capture caveat (Sentinel ruling 2026-12-15): GDI BitBlt can come back BLACK
   for some fullscreen DirectX / protected windows. v1 ships GDI; if a suite
   task hits a black capture, we revisit Windows Graphics Capture.
+- Dark theme only.

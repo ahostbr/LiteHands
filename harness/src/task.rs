@@ -16,6 +16,10 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
+    /// Root-relative folders created before anything else (gitignored
+    /// work folders like sandbox/ and downloads/ may not exist yet).
+    #[serde(default)]
+    pub mkdir: Vec<String>,
     /// `(dest, source)` pairs, root-relative and `{var}`-substituted; source
     /// files are copied onto the destination before the task spawns.
     #[serde(default)]
@@ -23,6 +27,11 @@ pub struct Setup {
     /// Root-relative paths deleted before the task spawns (files only).
     #[serde(default)]
     pub remove: Vec<String>,
+    /// Root-relative files whose modified time is set to now, in order,
+    /// last: a copy keeps its source's mtime, so "the newest file" needs
+    /// this to mean one file.
+    #[serde(default)]
+    pub touch: Vec<String>,
 }
 
 /// One task file. Unknown fields are rejected: a typo'd check kind must fail

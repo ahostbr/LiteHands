@@ -1,7 +1,9 @@
 # desktop-1: rename the newest file in the sandbox; setup re-seeds the
-# sandbox and deletes renamed.txt so every run starts identical.
+# sandbox, deletes renamed.txt, and touches seed-b last so it is the one
+# newest file (a copy keeps its source's mtime). Pass needs renamed.txt to
+# BE seed-b (sha) and seed-a left alone.
 id = "desktop-1"
-spoken = "In Explorer on the second monitor, rename the newest file in the sandbox folder to renamed.txt."
+spoken = "In Explorer, open the folder harness/sandbox and rename the newest file in it to renamed.txt."
 timeout_s = 180
 
 [vars]
@@ -13,7 +15,13 @@ copy = [
   ["{sandbox}/seed-a.txt", "fixtures/sandbox-seed/seed-a.txt"],
   ["{sandbox}/seed-b.txt", "fixtures/sandbox-seed/seed-b.txt"],
 ]
+touch = ["{sandbox}/seed-a.txt", "{sandbox}/seed-b.txt"]
+
+[[check]]
+kind = "sha_match"
+path = "{sandbox}/renamed.txt"
+reference = "fixtures/sandbox-seed/seed-b.txt"
 
 [[check]]
 kind = "file_exists"
-path = "{sandbox}/renamed.txt"
+path = "{sandbox}/seed-a.txt"
