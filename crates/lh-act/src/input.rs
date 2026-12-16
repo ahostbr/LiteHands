@@ -194,8 +194,37 @@ impl<B: InputBackend> InputBackend for GuardedBackend<B> {
 pub struct SendInputBackend {
     guard: Option<ForegroundGuard>,
     held: Mutex<Vec<InputEvent>>,
-    /// Virtual-desktop bounds for MOUSEEVENTF_ABSOLUTE normalization.
-    bounds: (i32, i32, i32, i32),
+}
+
+/// One wheel notch, in the units MOUSEEVENTF_WHEEL expects.
+const WHEEL_DELTA: i32 = 120;
+const KEYEVENTF_KEYUP: u32 = 2;
+const KEYEVENTF_UNICODE: u32 = 4;
+
+/// Desktop pixel -> the 0..65535 range MOUSEEVENTF_VIRTUALDESK uses. Rounds
+/// up because Windows maps back with `n * size / 65536` rounded down, so the
+/// cursor lands on exactly `p`. Points off the desktop clamp to its edge.
+fn normalize_axis(p: i32, min: i32, max: i32) -> i32 {
+    let size = i64::from(max - min).max(1);
+    let p = i64::from(p - min).clamp(0, size - 1);
+    ((p * 65_536 + size - 1) / size) as i32
+}
+
+/// The `(vk, scan, flags)` events that type `c`: UTF-16 units (two for an
+/// emoji), and a real Enter for a newline. `\r` types nothing, so `\r\n` is
+/// one Enter.
+fn char_events(c: char) -> Vec<(u16, u16, u32)> {
+    match c {
+        '\r' => Vec::new(),
+        '\n' => vec![(0x0D, 0, 0), (0x0D, 0, KEYEVENTF_KEYUP)],
+        _ => c
+            .encode_utf16(&mut [0; 2])
+            .iter()
+            .flat_map(|unit| {
+                [(0, *unit, KEYEVENTF_UNICODE), (0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]
+            })
+            .collect(),
+    }
 }
 
 #[cfg(windows)]
@@ -217,14 +246,7 @@ fn desktop_bounds() -> Result<(i32, i32, i32, i32), String> {
 #[cfg(windows)]
 impl SendInputBackend {
     pub fn new(guard: Option<ForegroundGuard>) -> Result<Self, String> {
-        Ok(Self { guard, held: Mutex::new(Vec::new()), bounds: desktop_bounds()? })
-    }
-
-    fn normalize(&self, x: i32, y: i32) -> (u32, u32) {
-        let (min_x, min_y, max_x, max_y) = self.bounds;
-        let nx = ((x - min_x) as u32 * 65_535) / (max_x - min_x) as u32;
-        let ny = ((y - min_y) as u32 * 65_535) / (max_y - min_y) as u32;
-        (nx.min(65_535), ny.min(65_535))
+        Ok(Self { guard, held: Mutex::new(Vec::new()) })
     }
 }
 
@@ -237,7 +259,7 @@ impl SendInputBackend {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, KEYBDINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
             MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
         };
         let mut inputs: Vec<INPUT> = Vec::new();
         // Macros, not closures: two closures would each hold &mut inputs.
@@ -259,12 +281,13 @@ impl SendInputBackend {
         }
         match ev {
             InputEvent::Mouse(MouseEvent::Move { x, y }) => {
-                let (nx, ny) = self.normalize(*x, *y);
+                // Read per move: monitors can be added or rearranged.
+                let (min_x, min_y, max_x, max_y) = desktop_bounds()?;
                 push_mouse!(MOUSEINPUT {
-                    dx: nx as i32,
-                    dy: ny as i32,
+                    dx: normalize_axis(*x, min_x, max_x),
+                    dy: normalize_axis(*y, min_y, max_y),
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: crate::kbhook::INJECT_TAG,
                 });
@@ -287,13 +310,16 @@ impl SendInputBackend {
             }
             InputEvent::Mouse(MouseEvent::Scroll { amount }) => {
                 push_mouse!(MOUSEINPUT {
-                    dx: 0, dy: 0, mouseData: *amount as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG,
+                    dx: 0, dy: 0, mouseData: amount.saturating_mul(WHEEL_DELTA) as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG,
                 });
             }
             InputEvent::Char(c) => {
-                // Unicode chord: one down + one up KEYEVENTF_UNICODE event.
-                push_key!(KEYBDINPUT { wVk: 0, wScan: *c as u16, dwFlags: 4, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
-                push_key!(KEYBDINPUT { wVk: 0, wScan: *c as u16, dwFlags: 4 | 2, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
+                for (vk, scan, flags) in char_events(*c) {
+                    push_key!(KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
+                }
+                if inputs.is_empty() {
+                    return Ok(());
+                }
             }
             InputEvent::Key { vk, down } => {
                 push_key!(KEYBDINPUT { wVk: *vk, wScan: 0, dwFlags: if *down { 0 } else { 2 }, time: 0, dwExtraInfo: crate::kbhook::INJECT_TAG });
@@ -422,6 +448,29 @@ mod tests {
         );
         assert!(backend.held().is_empty(), "nothing held after halt");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every pixel of a three-monitor desktop (left edge at -1920) survives
+    /// the trip through Windows' own mapping back to pixels.
+    #[test]
+    fn normalized_moves_land_on_the_exact_pixel() {
+        let (min, max) = (-1920, 5360);
+        for p in min..max {
+            let n = i64::from(normalize_axis(p, min, max));
+            assert!((0..=65_535).contains(&n), "{p} -> {n}");
+            assert_eq!((n * i64::from(max - min) / 65_536) as i32 + min, p);
+        }
+        assert_eq!(normalize_axis(-9999, min, max), normalize_axis(min, min, max));
+        assert_eq!(normalize_axis(9999, min, max), normalize_axis(max - 1, min, max));
+    }
+
+    #[test]
+    fn typing_sends_utf16_units_and_a_real_enter() {
+        assert_eq!(char_events('é'), vec![(0, 0xE9, 4), (0, 0xE9, 6)]);
+        let emoji: Vec<u16> = char_events('😀').iter().map(|e| e.1).collect();
+        assert_eq!(emoji, vec![0xD83D, 0xD83D, 0xDE00, 0xDE00], "both surrogates, not one cut-off unit");
+        assert_eq!(char_events('\n'), vec![(0x0D, 0, 0), (0x0D, 0, 2)]);
+        assert!(char_events('\r').is_empty(), "CRLF is one Enter");
     }
 
     /// release_held with nothing held is a no-op: no phantom key-ups.
