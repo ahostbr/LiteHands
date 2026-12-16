@@ -1,7 +1,7 @@
 # browser-1: fill and submit the fixture form; the page "writes" its result
 # by DOWNLOADING submitted.json — the pass check reads that file on disk.
 id = "browser-1"
-spoken = "Open the default browser, go to the file harness/fixtures/form.html, fill the form with name Ryan, email ryan@example.com, message LiteHands test, and submit it. Submitting downloads submitted.json; move that downloaded file into the folder harness/downloads."
+spoken = "Open a NEW window of the default browser (leave every browser window that is already open alone), go to the file harness/fixtures/form.html in it, fill the form with name Ryan, email ryan@example.com, message LiteHands test, and submit it. Submitting downloads submitted.json; move that downloaded file into the folder harness/downloads."
 timeout_s = 180
 
 [vars]

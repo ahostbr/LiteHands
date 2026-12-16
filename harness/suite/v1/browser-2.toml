@@ -2,7 +2,7 @@
 # download dir holds a file with the SAME SHA-256 as the fixture (compared
 # at runtime — no checksums in commits).
 id = "browser-2"
-spoken = "Open the default browser, go to the file harness/fixtures/form.html, download sample.txt, then move the downloaded file into the folder harness/downloads."
+spoken = "Open a NEW window of the default browser (leave every browser window that is already open alone), go to the file harness/fixtures/form.html in it, download sample.txt, then move the downloaded file into the folder harness/downloads."
 timeout_s = 180
 
 [vars]
