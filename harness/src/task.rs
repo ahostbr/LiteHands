@@ -32,6 +32,22 @@ pub struct Setup {
     /// this to mean one file.
     #[serde(default)]
     pub touch: Vec<String>,
+    /// A fresh browser profile for the task (Ryan, 2026-12-16, after v1 run 1
+    /// clicked a file in his own Edge profile's download list): wiped and
+    /// re-made before each spawn, with downloads going straight to
+    /// `downloads`. The task tells the model to start the browser with
+    /// `--user-data-dir` set to it; the app refuses a browser started without.
+    #[serde(default)]
+    pub browser_profile: Option<BrowserProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserProfile {
+    /// Root-relative profile folder (under the gitignored sandbox/).
+    pub dir: String,
+    /// Root-relative folder the profile saves downloads to.
+    pub downloads: String,
 }
 
 /// One task file. Unknown fields are rejected: a typo'd check kind must fail

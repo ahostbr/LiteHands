@@ -22,7 +22,7 @@
   <button type="submit">Submit</button>
 </form>
 
-<p><a class="dl" id="dl-sample" href="sample.txt" download>Download sample.txt</a></p>
+<p><a class="dl" id="dl-sample" href="#" data-b64="TGl0ZUhhbmRzIHNhbXBsZSBkb3dubG9hZCBmb3IgVDE0NjYgV1MxIGJyb3dzZXItMi4NCklmIHRoaXMgZmlsZSBsYW5kcyBpbiB0aGUgZG93bmxvYWQgZGlyIHdpdGggdGhlIHNhbWUgU0hBLTI1NiBhcw0KaGFybmVzcy9maXh0dXJlcy9zYW1wbGUudHh0LCB0aGUgZG93bmxvYWQgd29ya2VkLiBPdXRjb21lcyBhcmUgY2hlY2tlZCBvbg0KZGlzaywgbmV2ZXIgZnJvbSB0aGUgbW9kZWwncyBvd24gd29yZHMu">Download sample.txt</a></p>
 
 <script>
 // A file:// page cannot write to disk directly, so "submitting" triggers a
@@ -42,6 +42,22 @@ document.getElementById('f').addEventListener('submit', function (ev) {
   var a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'submitted.json';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+});
+// sample.txt goes out as a blob download, like submitted.json: Chromium
+// ignores the `download` attribute on file:// links and just shows the file
+// (2026-12-16 probe). data-b64 holds fixtures/sample.txt byte for byte; the
+// suite test checks they match.
+document.getElementById('dl-sample').addEventListener('click', function (ev) {
+  ev.preventDefault();
+  var bin = atob(ev.currentTarget.dataset.b64);
+  var bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([bytes], { type: 'text/plain' }));
+  a.download = 'sample.txt';
   document.body.appendChild(a);
   a.click();
   setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);

@@ -1,7 +1,7 @@
 # browser-1: fill and submit the fixture form; the page "writes" its result
 # by DOWNLOADING submitted.json — the pass check reads that file on disk.
 id = "browser-1"
-spoken = "Open a NEW window of the default browser (leave every browser window that is already open alone), go to the file harness/fixtures/form.html in it, fill the form with name Ryan, email ryan@example.com, message LiteHands test, and submit it. Submitting downloads submitted.json; move that downloaded file into the folder harness/downloads."
+spoken = "Open a NEW Chrome window in a throwaway profile: start chrome.exe with --user-data-dir set to the full path of harness/sandbox/browser-profile, plus --no-first-run and --new-window (leave every browser window that is already open alone). In it, go to the file harness/fixtures/form.html, fill the form with name Ryan, email ryan@example.com, message LiteHands test, and submit it. Submitting downloads submitted.json; that profile saves downloads straight into harness/downloads."
 timeout_s = 180
 
 [vars]
@@ -9,11 +9,14 @@ download = "downloads"
 
 [setup]
 # Fresh download state: a submitted.json from a previous run must not pass
-# this run vacuously. The browser saves to the user's own Downloads folder,
-# which the harness never touches; the task asks the model to move its
-# fresh download here.
+# this run vacuously. The throwaway profile (Ryan, 2026-12-16) saves straight
+# here; the user's own profile and Downloads are never used.
 mkdir = ["{download}"]
 remove = ["{download}/submitted.json"]
+
+[setup.browser_profile]
+dir = "sandbox/browser-profile"
+downloads = "{download}"
 
 [[check]]
 kind = "json_field"

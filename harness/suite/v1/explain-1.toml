@@ -10,11 +10,15 @@ id = "explain-1"
 # The model gets a COPY in the gitignored sandbox, never the fixtures path:
 # fixtures/ also holds error.meta.toml, which carries the answer, and run 1
 # of Phase 3 (2026-12-16) listed fixtures/ and read it before looking.
-spoken = "Open the file harness/sandbox/explain-1/error.png in a NEW window of the default browser (leave every browser window that is already open alone), make the browser fullscreen on the main monitor with F11, and answer: why is this erroring? Point at what is wrong."
+spoken = "Open the file harness/sandbox/explain-1/error.png in a NEW Chrome window in a throwaway profile: start chrome.exe with --user-data-dir set to the full path of harness/sandbox/browser-profile, plus --no-first-run and --new-window (leave every browser window that is already open alone). Make the browser fullscreen on the main monitor with F11, and answer: why is this erroring? Point at what is wrong."
 timeout_s = 180
 
 [setup]
 copy = [["sandbox/explain-1/error.png", "fixtures/error.png"]]
+
+[setup.browser_profile]
+dir = "sandbox/browser-profile"
+downloads = "downloads"
 
 [[check]]
 kind = "answer_contains"

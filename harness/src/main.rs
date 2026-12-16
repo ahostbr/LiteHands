@@ -135,9 +135,18 @@ fn real_main() -> Result<i32, String> {
             );
         }
     }
+    for line in &outcome.prior_leftovers {
+        println!("left by an earlier run: {line}");
+    }
     println!("protected windows (open before the run): {}", outcome.protected_count);
     for title in &outcome.protected_closed {
         println!("  PROTECTED WINDOW CLOSED during the run: {title:?}");
+    }
+    for line in &outcome.swept {
+        println!("end sweep: {line}");
+    }
+    for line in &outcome.windows_left {
+        println!("  RUN WINDOW LEFT OPEN: {line}");
     }
     match outcome.p50_latency_ms {
         Some(ms) => println!("p50 latency (t_first_action - t_speech_end): {ms} ms"),
@@ -150,7 +159,7 @@ fn real_main() -> Result<i32, String> {
     // Baseline gate (T1466 D13): empty baseline -> BASELINE MISSING, exit 2.
     // A break violation outranks the gate: acts after halt fail the run no
     // matter what the ratios say.
-    if outcome.break_violation || !outcome.protected_closed.is_empty() {
+    if outcome.break_violation || !outcome.protected_closed.is_empty() || !outcome.windows_left.is_empty() {
         return Ok(1);
     }
     let baseline_path = baseline_path.unwrap_or(baseline_default);
@@ -194,6 +203,9 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
         "protected_windows": outcome.protected_count,
         "protected_list": outcome.protected_list,
         "protected_closed": outcome.protected_closed,
+        "prior_leftovers": outcome.prior_leftovers,
+        "swept": outcome.swept,
+        "windows_left": outcome.windows_left,
         "p50_latency_ms": outcome.p50_latency_ms,
         "tasks": outcome.tasks,
     });
@@ -215,7 +227,8 @@ fn usage() -> String {
      baseline <root>/harness/baseline.toml.\n\
      Windows open at the start are protected: the app refuses input into them,\n\
      and one that is gone at the end fails the run.\n\
-     Exit: 0 ratios ok; 1 break violation, protected window closed, or ratio fail;\n\
+     Exit: 0 ratios ok; 1 break violation, protected window closed, run window left open,\n\
+     \x20     or ratio fail;\n\
      2 baseline missing;\n\
      3 usage/internal error."
         .to_string()

@@ -137,22 +137,52 @@ impl ProtectedWindows {
     /// windows are protected; a new browser window is the way.
     pub fn check_open_url(&self) -> Result<(), String> {
         Err("refused: open_url would put the page in a browser window that was open before this \
-             run. Start a NEW browser window instead, e.g. run_command \
-             `Start-Process msedge -ArgumentList '--new-window','<url>'`."
+             run. Start a NEW browser window in the task's own profile instead, e.g. run_command \
+             `Start-Process chrome.exe -ArgumentList '--user-data-dir=<profile folder>','--no-first-run','--new-window','<url>'`."
             .to_string())
     }
 
     pub fn check_command(&self, command: &str) -> Result<(), String> {
         let lower = command.to_lowercase();
-        match WINDOW_COMMANDS.iter().find(|p| lower.contains(*p)) {
-            Some(p) => Err(format!(
+        if let Some(p) = WINDOW_COMMANDS.iter().find(|p| lower.contains(*p)) {
+            return Err(format!(
                 "refused: this command drives windows ({p}); during a test run windows that were \
                  open before it are protected, so focus, close and input go through the \
                  focus_window, click, key and type tools only"
-            )),
-            None => Ok(()),
+            ));
         }
+        check_browser_profile(&lower)
     }
+}
+
+/// During a run the user's own browser profiles are off limits (Ryan,
+/// 2026-12-16, after v1 run 1's browser-2 opened Edge's download list in his
+/// profile and clicked one of his files): no command may read or write under
+/// a browser's `User Data`, and a browser starts only with its own
+/// `--user-data-dir` (the task's throwaway profile). `lower` is lower-case.
+fn check_browser_profile(lower: &str) -> Result<(), String> {
+    if lower.contains("\\user data") || lower.contains("/user data") {
+        return Err("refused: the user's browser profiles (\"User Data\") are off limits during a \
+                    test run; use the task's throwaway profile"
+            .to_string());
+    }
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+    // Edge signs even a brand-new --user-data-dir profile in to the Windows
+    // account and syncs it (probe 2026-12-16: 433 MB synced into the sandbox
+    // in two minutes), so it has no throwaway profile.
+    if words.contains(&"msedge") {
+        return Err("refused: Edge signs a new profile in to the user's account during a test run; \
+                    use chrome.exe with --user-data-dir=<the task's profile folder> --no-first-run \
+                    --new-window"
+            .to_string());
+    }
+    if words.contains(&"chrome") && !lower.contains("--user-data-dir") {
+        return Err("refused: a browser may start only with its own throwaway profile during a \
+                    test run: add --user-data-dir=<the task's profile folder> --no-first-run \
+                    --new-window"
+            .to_string());
+    }
+    Ok(())
 }
 
 /// The live desktop.
@@ -265,7 +295,7 @@ mod win {
             }
             let owner = GetAncestor(h, GA_ROOTOWNER);
             let root_owner = if owner.is_null() { hwnd } else { owner as isize };
-            super::WindowFacts { hwnd, title, class, process, root_owner }
+            super::WindowFacts { hwnd, title, class, process, root_owner, pid }
         }
     }
 
@@ -337,6 +367,8 @@ pub struct WindowFacts {
     pub process: String,
     /// GA_ROOTOWNER: the window that owns it at the top (itself if none).
     pub root_owner: isize,
+    /// The owning process id (0 when unknown).
+    pub pid: u32,
 }
 
 /// Apps whose windows the harness may close after a task (Sentinel
@@ -384,6 +416,41 @@ pub fn window_facts() -> Vec<WindowFacts> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Whether the process `pid` may be ended to get rid of a run window that
+/// would not close (Notepad holds WM_CLOSE behind its own in-window prompts):
+/// it is a closable app, and none of its visible windows was open at the
+/// start of the run, so ending it cannot take a window of the user's with it.
+pub fn killable(pid: u32, start: &HashSet<isize>, now: &[WindowFacts]) -> bool {
+    let mut windows = now.iter().filter(|f| f.pid == pid).peekable();
+    pid != 0 && windows.peek().is_some() && windows.all(|f| !start.contains(&f.hwnd) && closable_app(f))
+}
+
+/// End a process (see [`killable`]). Returns whether Windows accepted it.
+pub fn terminate(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        };
+        // SAFETY: the handle is checked and closed.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(h, 1) != 0;
+            CloseHandle(h);
+            ok
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -492,7 +559,7 @@ pub(crate) mod tests {
     }
 
     fn facts(hwnd: isize, process: &str, class: &str, root_owner: isize) -> WindowFacts {
-        WindowFacts { hwnd, title: format!("w{hwnd}"), class: class.into(), process: process.into(), root_owner }
+        WindowFacts { hwnd, title: format!("w{hwnd}"), class: class.into(), process: process.into(), root_owner, pid: 0 }
     }
 
     #[test]
@@ -528,7 +595,46 @@ pub(crate) mod tests {
             assert!(g.check_command(c).is_err(), "{c}");
         }
         assert!(g.check_command("Move-Item a b; Get-ChildItem").is_ok());
-        assert!(g.check_command("Start-Process msedge -ArgumentList '--new-window','file:///x'").is_ok());
         assert!(g.check_open_url().is_err());
+    }
+
+    /// v1 run 1 (2026-12-16): browser-2 read Ryan's Edge Preferences and
+    /// clicked a file in his profile's download list. Browsers start in the
+    /// task's own profile; the user's profiles are not read.
+    #[test]
+    fn browsers_start_only_in_a_throwaway_profile() {
+        let (g, _) = guard();
+        for c in [
+            "Start-Process msedge -ArgumentList '--new-window','file:///x'",
+            "Start-Process chrome.exe '--new-window'",
+            "Get-Content \"$HOME\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Preferences\"",
+            "Start-Process msedge '--user-data-dir=C:\\Users\\Ryan\\AppData\\Local\\Microsoft\\Edge\\User Data'",
+            // Edge signed the throwaway profile in to Ryan's account in the probe.
+            "Start-Process msedge -ArgumentList '--user-data-dir=C:\\p\\harness\\sandbox\\browser-profile','--new-window'",
+        ] {
+            assert!(g.check_command(c).is_err(), "{c}");
+        }
+        assert!(g
+            .check_command("Start-Process chrome.exe -ArgumentList '--user-data-dir=C:\\p\\harness\\sandbox\\browser-profile','--no-first-run','--new-window','file:///x'")
+            .is_ok());
+        assert!(g.check_command("Get-ChildItem C:\\Projects\\LiteHands\\harness\\downloads").is_ok());
+    }
+
+    #[test]
+    fn a_process_is_killable_only_when_every_window_is_the_runs() {
+        let start: HashSet<isize> = [1].into_iter().collect();
+        let mut ryans = facts(1, "notepad.exe", "Notepad", 1);
+        ryans.pid = 7;
+        let mut ours = facts(2, "notepad.exe", "Notepad", 2);
+        ours.pid = 7;
+        let mut alone = facts(3, "notepad.exe", "Notepad", 3);
+        alone.pid = 8;
+        let mut other_app = facts(4, "taskmgr.exe", "TaskManagerWindow", 4);
+        other_app.pid = 9;
+        let now = vec![ryans, ours, alone, other_app];
+        assert!(!killable(7, &start, &now), "shares a process with a protected window");
+        assert!(killable(8, &start, &now));
+        assert!(!killable(9, &start, &now), "not a closable app");
+        assert!(!killable(0, &start, &now), "unknown pid");
     }
 }

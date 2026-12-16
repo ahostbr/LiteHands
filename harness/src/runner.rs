@@ -25,6 +25,7 @@ use serde::Serialize;
 
 use crate::{
     checks::{self, CheckReport},
+    ledger::{Ledger, OwnedWindow},
     task::{TaskDef, load_suite},
 };
 
@@ -105,6 +106,15 @@ pub struct RunOutcome {
     /// Titles of protected windows that no longer exist at the end. The run
     /// fails when any are listed.
     pub protected_closed: Vec<String>,
+    /// Windows an EARLIER run left open, found through the ledger at the
+    /// start and closed (never protected), "closed|killed|still open ...".
+    pub prior_leftovers: Vec<String>,
+    /// The end-of-run sweep: every window the run opened that was still up
+    /// after the last task, and what became of it.
+    pub swept: Vec<String>,
+    /// Run windows still open after everything. The run fails when any are
+    /// listed (Sentinel 3fb4c22a: every run ends with zero harness windows).
+    pub windows_left: Vec<String>,
 }
 
 /// Run the whole suite. Returns the outcome; writing the receipt and exit
@@ -123,11 +133,29 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
     let mut task_reports: Vec<TaskReport> = Vec::new();
     let mut break_violation = false;
 
-    // Every window open now is off limits to the run: the app refuses input
-    // into them, and any that is gone at the end fails the run.
-    let protected = if opts.protect_windows { lh_act::guard::snapshot() } else { Vec::new() };
+    // Windows an earlier run opened are the harness's, not the user's: found
+    // through the ledger, never protected, closed before the first task.
+    let ledger = Ledger::new(opts.log_dir.join("owned-windows.jsonl"));
+    let left = if opts.protect_windows {
+        crate::ledger::leftovers(&ledger.load(), &lh_act::guard::window_facts())
+    } else {
+        Vec::new()
+    };
+    let left_set: HashSet<isize> = left.iter().map(|f| f.hwnd).collect();
+
+    // Every other window open now is off limits to the run: the app refuses
+    // input into them, and any that is gone at the end fails the run.
+    let protected: Vec<_> = if opts.protect_windows {
+        lh_act::guard::snapshot().into_iter().filter(|w| !left_set.contains(&w.hwnd)).collect()
+    } else {
+        Vec::new()
+    };
     let protected_env = protected.iter().map(|w| w.hwnd.to_string()).collect::<Vec<_>>().join(",");
     let start_set: HashSet<isize> = protected.iter().map(|w| w.hwnd).collect();
+    let prior_leftovers = close_windows(&left, &start_set);
+    if opts.protect_windows {
+        let _ = ledger.prune(&lh_act::guard::window_facts());
+    }
 
     for _rep in 1..=opts.repeat.max(1) {
         for (file, task) in &tasks {
@@ -153,7 +181,11 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
             let latency_ms = obs.first_action_ms.zip(obs.speech_end_ms).map(|(a, s)| a - s);
             // After the verdict: close what this task opened, so a task that
             // timed out with a dialog up does not hand it to the next one.
-            let cleanup = if opts.protect_windows { cleanup_task_windows(&start_set, &before_task) } else { Vec::new() };
+            let cleanup = if opts.protect_windows {
+                cleanup_task_windows(&ledger, &run_id, &start_set, &before_task)
+            } else {
+                Vec::new()
+            };
             task_reports.push(TaskReport {
                 id: task.id.clone(),
                 file: file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -175,6 +207,20 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
         }
     }
 
+    // The sweep: anything the run opened that is still up (a task's cleanup
+    // that did not take, a window that appeared after its task ended).
+    let swept = if opts.protect_windows {
+        cleanup_task_windows(&ledger, &run_id, &start_set, &HashSet::new())
+    } else {
+        Vec::new()
+    };
+    let windows_left: Vec<String> = prior_leftovers
+        .iter()
+        .chain(&swept)
+        .filter(|l| l.starts_with("still open"))
+        .cloned()
+        .collect();
+
     let latencies: Vec<i64> = task_reports.iter().filter_map(|t| t.latency_ms).collect();
     let protected_closed = protected
         .iter()
@@ -190,24 +236,63 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
         protected_count: protected.len(),
         protected_list: protected.iter().map(|w| format!("{} {}", w.hwnd, w.title)).collect(),
         protected_closed,
+        prior_leftovers,
+        swept,
+        windows_left,
     })
 }
 
-/// Close the windows a task opened (see `lh_act::guard::cleanup_targets`)
-/// and report each: closed, or still open a second later.
-fn cleanup_task_windows(start: &HashSet<isize>, before_task: &HashSet<isize>) -> Vec<String> {
+/// Close the windows a task opened (see `lh_act::guard::cleanup_targets`),
+/// writing each to the ledger first so a window that survives is known to
+/// the next run. An empty `before_task` makes this the end-of-run sweep.
+fn cleanup_task_windows(
+    ledger: &Ledger,
+    run_id: &str,
+    start: &HashSet<isize>,
+    before_task: &HashSet<isize>,
+) -> Vec<String> {
     let targets = lh_act::guard::cleanup_targets(start, before_task, &lh_act::guard::window_facts());
-    for t in &targets {
+    let owned: Vec<OwnedWindow> = targets.iter().map(|t| OwnedWindow::of(t, run_id)).collect();
+    let mut lines = Vec::new();
+    if let Err(e) = ledger.record(&owned) {
+        lines.push(format!("ledger not written ({e})"));
+    }
+    lines.extend(close_windows(&targets, start));
+    lines
+}
+
+/// WM_CLOSE each window (dialogs first), then end the process of any that is
+/// still up when every window of that process is the run's (Notepad holds
+/// WM_CLOSE behind its in-window "cannot find file" and "save?" prompts).
+/// One line per window: "closed|killed|still open <exe> <hwnd> <title>".
+fn close_windows(targets: &[lh_act::guard::WindowFacts], start: &HashSet<isize>) -> Vec<String> {
+    let mut ordered: Vec<_> = targets.to_vec();
+    ordered.sort_by_key(|t| t.class != "#32770");
+    for t in &ordered {
         lh_act::guard::close_window(t.hwnd);
         thread::sleep(Duration::from_millis(150));
     }
-    if !targets.is_empty() {
+    if !ordered.is_empty() {
         thread::sleep(Duration::from_millis(1000));
     }
-    targets
+    let mut killed: HashSet<u32> = HashSet::new();
+    let now = lh_act::guard::window_facts();
+    for t in ordered.iter().filter(|t| lh_act::guard::still_open(t.hwnd)) {
+        if !killed.contains(&t.pid) && lh_act::guard::killable(t.pid, start, &now) && lh_act::guard::terminate(t.pid) {
+            killed.insert(t.pid);
+        }
+    }
+    if !killed.is_empty() {
+        thread::sleep(Duration::from_millis(500));
+    }
+    ordered
         .iter()
         .map(|t| {
-            let state = if lh_act::guard::still_open(t.hwnd) { "still open" } else { "closed" };
+            let state = if !lh_act::guard::still_open(t.hwnd) {
+                if killed.contains(&t.pid) { "killed" } else { "closed" }
+            } else {
+                "still open"
+            };
             format!("{state} {} {} {:?}", t.process, t.hwnd, t.title)
         })
         .collect()
@@ -232,6 +317,9 @@ fn apply_setup(root: &Path, task: &TaskDef) -> Result<(), String> {
     for dir in &task.setup.mkdir {
         let dir = crate::task::subst(dir, &task.vars)?;
         std::fs::create_dir_all(root.join(&dir)).map_err(|e| format!("mkdir {dir}: {e}"))?;
+    }
+    if let Some(bp) = &task.setup.browser_profile {
+        make_browser_profile(&root.join(crate::task::subst(&bp.dir, &task.vars)?), &root.join(crate::task::subst(&bp.downloads, &task.vars)?))?;
     }
     for (dest, src) in &task.setup.copy {
         let dest = crate::task::subst(dest, &task.vars)?;
@@ -264,6 +352,29 @@ fn apply_setup(root: &Path, task: &TaskDef) -> Result<(), String> {
             .map_err(|e| format!("touch {p}: {e}"))?;
     }
     Ok(())
+}
+
+/// Wipe and re-make a Chromium profile (Edge and Chrome share the format)
+/// whose downloads land in `downloads` without asking, and which skips the
+/// first-run pages. A profile still held by a running browser cannot be
+/// wiped: that fails the task's setup rather than reusing stale state.
+fn make_browser_profile(dir: &Path, downloads: &Path) -> Result<(), String> {
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(|e| format!("browser profile {} is still in use: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(dir.join("Default")).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(downloads).map_err(|e| format!("mkdir {}: {e}", downloads.display()))?;
+    let target = std::path::absolute(downloads).map_err(|e| e.to_string())?.display().to_string();
+    let prefs = serde_json::json!({
+        "download": { "default_directory": target, "prompt_for_download": false, "directory_upgrade": true },
+        "savefile": { "default_directory": target },
+        "browser": { "has_seen_welcome_page": true },
+        // No account in a throwaway profile (the Edge probe signed one in).
+        "signin": { "allowed": false },
+    });
+    std::fs::write(dir.join("Default").join("Preferences"), prefs.to_string())
+        .map_err(|e| format!("write Preferences: {e}"))?;
+    std::fs::write(dir.join("First Run"), "").map_err(|e| format!("write First Run: {e}"))
 }
 
 /// Spawn the app for one task and observe its log until `task_end`, timeout,
@@ -388,6 +499,11 @@ fn verdict_for(task: &TaskDef, obs: &Observed, anchor: &Path, end: RunEnd) -> (S
                     failure = Some(format!("{}: {}", report.kind, report.detail));
                 }
                 reports.push(report);
+            }
+            if failure.is_none()
+                && let Some(cmd) = checks::shell_solved(&task.check, &task.vars, &obs.entries)
+            {
+                failure = Some(format!("solved by shell, not on screen: {cmd}"));
             }
             match failure {
                 Some(detail) => ("fail".to_string(), detail, reports),
@@ -634,6 +750,27 @@ touch = ["{sb}/a.txt", "{sb}/b.txt"]
         assert!(!dir.join("sbx/leftover.txt").exists(), "leftover removed");
         let mtime = |p: &str| std::fs::metadata(dir.join(p)).unwrap().modified().unwrap();
         assert!(mtime("sbx/b.txt") > mtime("sbx/a.txt"), "the last touched is the newest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_setup_makes_a_fresh_browser_profile_that_downloads_into_the_harness() {
+        let dir = std::env::temp_dir().join("lh-harness-profile");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sb/profile/Default/Cache")).unwrap();
+        std::fs::write(dir.join("sb/profile/Default/History"), "old run").unwrap();
+        let task = task_with_setup(
+            "[setup.browser_profile]\ndir = \"sb/profile\"\ndownloads = \"downloads\"\n",
+        );
+        apply_setup(&dir, &task).unwrap();
+        assert!(!dir.join("sb/profile/Default/History").exists(), "the old profile is wiped");
+        assert!(dir.join("sb/profile/First Run").is_file() && dir.join("downloads").is_dir());
+        let prefs: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("sb/profile/Default/Preferences")).unwrap()).unwrap();
+        let target = std::path::PathBuf::from(prefs["download"]["default_directory"].as_str().unwrap());
+        assert!(target.is_absolute() && target.ends_with("downloads"), "{target:?}");
+        assert_eq!(prefs["download"]["prompt_for_download"], false);
+        assert_eq!(prefs["signin"]["allowed"], false, "a throwaway profile never signs in");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -159,6 +159,14 @@ fn parse_button(args: &Value) -> Result<Button, String> {
 }
 
 /// `"ctrl+shift+s"` → virtual-key codes, in order.
+/// Text that is only a chord led by a modifier ("ctrl+s", "Alt + F4").
+pub fn is_key_combo(text: &str) -> bool {
+    let first = text.split('+').next().unwrap_or("").trim().to_ascii_lowercase();
+    text.contains('+')
+        && matches!(first.as_str(), "ctrl" | "control" | "shift" | "alt" | "win" | "windows" | "meta")
+        && parse_keys(text).is_ok()
+}
+
 pub fn parse_keys(spec: &str) -> Result<Vec<u16>, String> {
     spec.split('+')
         .map(|part| {
@@ -284,7 +292,14 @@ fn execute_inner(
             }
             runner.scroll(amount).map(ok)
         }
-        "type" => runner.type_text(&text(&args, "text")?).map(ok),
+        "type" => {
+            let t = text(&args, "text")?;
+            if is_key_combo(&t) {
+                // v1 run 1 (2026-12-16): desktop-2 typed "ctrl+s" into Notepad twice.
+                return Err(format!("{t:?} is a key combination, not text: use the key tool with keys={t:?}"));
+            }
+            runner.type_text(&t).map(ok)
+        }
         "key" => {
             let keys = parse_keys(&text(&args, "keys")?)?;
             runner.chord(&keys).map(ok)
@@ -329,6 +344,7 @@ fn execute_inner(
         }
         "open_app" => {
             let name = text(&args, "name")?;
+            runner.check_command(&name)?;
             gate("open_app", format!("open {name}"))?;
             tools.open_app(&name).map(ok)
         }
@@ -477,6 +493,16 @@ mod tests {
         assert_eq!(parse_keys("win+r").unwrap(), vec![0x5B, 0x52]);
         assert!(parse_keys("f25").is_err());
         assert!(parse_keys("ctrl+").is_err());
+    }
+
+    #[test]
+    fn key_combos_are_not_typed_as_text() {
+        assert!(is_key_combo("ctrl+s") && is_key_combo("Alt + F4") && is_key_combo("ctrl+shift+s"));
+        assert!(!is_key_combo("LiteHands works offline"));
+        assert!(!is_key_combo("a+b") && !is_key_combo("ctrl") && !is_key_combo("ctrl+s then save"));
+        let (runner, tools, _backend) = harness("combo", Mode::Auto);
+        let out = execute_tool(&runner, &tools, &screens(), &call("type", json!({"text": "ctrl+s"})));
+        assert!(out.starts_with("error:") && out.contains("key tool"), "{out}");
     }
 
     #[test]

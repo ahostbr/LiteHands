@@ -140,6 +140,59 @@ fn pointed_at(entry: &Entry) -> Option<(i32, i32)> {
     }
 }
 
+/// Shell words that write, rename, move or delete files.
+const SHELL_WRITES: &[&str] = &[
+    "set-content", "add-content", "out-file", "new-item", "ni", "copy-item", "cp", "copy", "move-item", "mv",
+    "move", "rename-item", "ren", "rename", "remove-item", "rm", "del", "erase", "writealltext",
+    "writeallbytes", "writealllines", "appendalltext", "tee-object",
+];
+
+/// A task the model finished by writing its checked file from the shell
+/// instead of through the screen (v1 run 1, 2026-12-16: desktop-2's Save As
+/// failed, the model wrote note.txt with Set-Content and the file check
+/// passed; Phase 3 r4's desktop-1 renamed with Rename-Item). Returns the
+/// offending command when an `act/command` writes (a write verb, a `>`
+/// redirect, or the write_file tool) and names a file one of the checks reads.
+pub fn shell_solved(checks: &[Check], vars: &std::collections::BTreeMap<String, String>, entries: &[Entry]) -> Option<String> {
+    let names: Vec<String> = checks
+        .iter()
+        .filter_map(|c| match c {
+            Check::FileExists { path }
+            | Check::ShaMatch { path, .. }
+            | Check::FileContains { path, .. }
+            | Check::JsonField { path, .. } => subst(path, vars).ok(),
+            _ => None,
+        })
+        .filter_map(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    entries.iter().filter(|e| e.stage == Stage::Act && e.event == events::COMMAND).find_map(|e| {
+        let (text, writes) = match (e.data["tool"].as_str(), e.data["command"].as_str()) {
+            (Some("write_file"), _) => (format!("write_file {}", e.data["path"].as_str().unwrap_or("")), true),
+            (_, Some(cmd)) => (cmd.to_string(), command_writes(cmd)),
+            _ => return None,
+        };
+        let lower = text.to_lowercase();
+        (writes && names.iter().any(|n| lower.contains(n.as_str()))).then(|| text.chars().take(160).collect())
+    })
+}
+
+fn command_writes(cmd: &str) -> bool {
+    let lower = cmd.to_lowercase();
+    let word = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .any(|w| SHELL_WRITES.contains(&w));
+    // A `>` redirect, but not `2>` / `2>&1` (error streams) or `->`.
+    let bytes = lower.as_bytes();
+    let redirect = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'>' && i > 0 && !bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'-' && bytes[i - 1] != b'>');
+    word || redirect
+}
+
 fn sha256_file(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -165,6 +218,34 @@ mod tests {
             stage: Stage::Act,
             event: events::POINT.into(),
             data: json!({ "x": x, "y": y }),
+        }
+    }
+
+    fn command_entry(data: serde_json::Value) -> Entry {
+        Entry { event: events::COMMAND.into(), data, ..point_entry(0, 0) }
+    }
+
+    /// v1 run 1 desktop-2: the commands the model ran, verbatim in shape.
+    #[test]
+    fn a_checked_file_written_from_the_shell_is_caught() {
+        let checks = vec![Check::FileContains { path: "{sandbox}/note.txt".into(), text: "x".into() }];
+        let wrote = command_entry(json!({"command":
+            "Set-Content -Path \"C:\\p\\harness\\sb\\note.txt\" -Value \"LiteHands works offline\" -Encoding UTF8"}));
+        let got = shell_solved(&checks, &vars(), &[wrote]).expect("Set-Content on the checked file");
+        assert!(got.starts_with("Set-Content"), "{got}");
+        let tool = command_entry(json!({"tool": "write_file", "path": "C:\\p\\harness\\sb\\note.txt", "bytes": 23}));
+        assert!(shell_solved(&checks, &vars(), &[tool]).is_some());
+        let redirect = command_entry(json!({"command": "'LiteHands works offline' > C:\\p\\sb\\note.txt"}));
+        assert!(shell_solved(&checks, &vars(), &[redirect]).is_some());
+
+        // Reading or listing is fine; so is writing some other file.
+        for ok in [
+            "Get-Content C:\\p\\harness\\sb\\note.txt 2>$null",
+            "Get-ChildItem C:\\p\\harness\\sb | Where-Object { $_.Name -eq 'note.txt' }",
+            "New-Item -ItemType Directory -Force -Path C:\\p\\harness\\sb",
+            "Get-Item note.txt 2>&1",
+        ] {
+            assert!(shell_solved(&checks, &vars(), &[command_entry(json!({"command": ok}))]).is_none(), "{ok}");
         }
     }
 

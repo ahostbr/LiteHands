@@ -6,5 +6,6 @@
 
 pub mod baseline;
 pub mod checks;
+pub mod ledger;
 pub mod runner;
 pub mod task;

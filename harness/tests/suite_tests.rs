@@ -222,3 +222,51 @@ fn spoken_requests_carry_the_checked_values() {
         }
     }
 }
+/// Ryan, 2026-12-16 (after v1 run 1 clicked a file in his own Edge profile's
+/// download list): every task that opens a browser runs it in a throwaway
+/// profile the setup makes, and the spoken request names that folder.
+#[test]
+fn browser_tasks_use_a_throwaway_profile() {
+    for (_, task) in suite_v1() {
+        if !task.spoken.contains("browser") {
+            continue;
+        }
+        let bp = task
+            .setup
+            .browser_profile
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} opens a browser without [setup.browser_profile]", task.id));
+        let dir = subst(&bp.dir, &task.vars).unwrap();
+        assert!(dir.starts_with("sandbox/"), "{}: profile outside the gitignored sandbox: {dir}", task.id);
+        assert!(task.spoken.contains(&format!("harness/{dir}")), "{}: spoken does not name harness/{dir}", task.id);
+        assert!(task.spoken.contains("--user-data-dir"), "{}", task.id);
+    }
+}
+
+/// Chromium ignores `download` on file:// links, so form.html serves
+/// sample.txt as a blob built from data-b64; those bytes must be the fixture's
+/// exactly, or browser-2's sha check can never pass.
+#[test]
+fn form_serves_sample_txt_byte_for_byte() {
+    let html = std::fs::read_to_string(harness_dir().join("fixtures/form.html")).unwrap();
+    let start = html.find("data-b64=\"").expect("data-b64 on the sample link") + "data-b64=\"".len();
+    let b64 = &html[start..start + html[start..].find('"').unwrap()];
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("not base64: {c}"),
+    };
+    let mut out = Vec::new();
+    for chunk in b64.as_bytes().chunks(4) {
+        let n = chunk.iter().filter(|&&c| c != b'=').count();
+        let mut acc = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            acc |= (if c == b'=' { 0 } else { val(c) as u32 }) << (18 - 6 * i);
+        }
+        out.extend_from_slice(&acc.to_be_bytes()[1..n]);
+    }
+    assert_eq!(out, std::fs::read(harness_dir().join("fixtures/sample.txt")).unwrap());
+}
