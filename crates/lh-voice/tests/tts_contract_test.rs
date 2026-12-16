@@ -241,3 +241,20 @@ fn stop_playback_reaches_the_sink_and_blocks_further_dispatch() {
     assert_eq!(sink.stops.load(Ordering::SeqCst), 1, "stop reached the sink");
     assert_eq!(backend.dispatch("Hello."), TtsDispatch::RefusedUncertain);
 }
+/// A stop ends the reply in progress, not speech for good: after
+/// new_utterance the backend tries again (here: nothing listens, so the
+/// honest answer is Unavailable, not the stuck RefusedUncertain).
+#[test]
+fn new_utterance_clears_a_stop() {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        drop(l);
+        p
+    };
+    let backend = VoiceApiBackend::with_sink(port, FakeSink::new()).unwrap();
+    backend.stop_playback();
+    assert_eq!(backend.dispatch("Hello."), TtsDispatch::RefusedUncertain);
+    backend.new_utterance();
+    assert_eq!(backend.dispatch("Hello."), TtsDispatch::Unavailable);
+}

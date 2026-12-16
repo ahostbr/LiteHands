@@ -58,6 +58,8 @@ struct FakeTts {
     frame: Arc<AtomicUsize>,
     stop_frame: AtomicUsize,
     stop_count: AtomicUsize,
+    /// Like the real backends: a stop refuses dispatch until new_utterance.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl FakeTts {
@@ -68,16 +70,24 @@ impl FakeTts {
             frame: Arc::new(AtomicUsize::new(0)),
             stop_frame: AtomicUsize::new(usize::MAX),
             stop_count: AtomicUsize::new(0),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
 
 impl TtsBackend for FakeTts {
     fn dispatch(&self, chunk: &str) -> TtsDispatch {
+        if self.stopped.load(Ordering::SeqCst) {
+            return TtsDispatch::RefusedUncertain;
+        }
         self.dispatches.lock().unwrap().push(chunk.to_string());
         TtsDispatch::Spoken
     }
+    fn new_utterance(&self) {
+        self.stopped.store(false, Ordering::SeqCst);
+    }
     fn stop_playback(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.playing.store(false, Ordering::SeqCst);
         self.stop_frame.store(self.frame.load(Ordering::SeqCst), Ordering::SeqCst);
         self.stop_count.fetch_add(1, Ordering::SeqCst);
@@ -89,17 +99,41 @@ impl TtsBackend for FakeTts {
 
 struct FakeSink {
     turns: Arc<std::sync::Mutex<Vec<(String, TurnSource)>>>,
+    /// "resume" and "yes"/"no" as they arrive.
+    commands: std::sync::Mutex<Vec<String>>,
+    safety: std::sync::OnceLock<Arc<Safety>>,
+    /// Whether an action waits for a yes.
+    waiting: std::sync::atomic::AtomicBool,
 }
 
 impl FakeSink {
     fn new() -> Arc<Self> {
-        Arc::new(Self { turns: Arc::new(std::sync::Mutex::new(Vec::new())) })
+        Arc::new(Self {
+            turns: Arc::new(std::sync::Mutex::new(Vec::new())),
+            commands: std::sync::Mutex::new(Vec::new()),
+            safety: std::sync::OnceLock::new(),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 }
 
 impl TurnSink for FakeSink {
     fn submit_turn(&self, text: String, source: TurnSource) {
         self.turns.lock().unwrap().push((text, source));
+    }
+    fn resume(&self) -> Result<(), String> {
+        self.commands.lock().unwrap().push("resume".into());
+        match self.safety.get() {
+            Some(safety) => safety.resume("voice"),
+            None => Err("no safety".into()),
+        }
+    }
+    fn answer(&self, yes: bool) -> Result<(), String> {
+        if !self.waiting.swap(false, Ordering::SeqCst) {
+            return Err("nothing is waiting for a yes".into());
+        }
+        self.commands.lock().unwrap().push(if yes { "yes" } else { "no" }.into());
+        Ok(())
     }
 }
 
@@ -146,6 +180,7 @@ fn harness(tag: &str, stt_response: &str, tts_playing: bool, settings: VoiceSett
     let stt = FakeStt::new(stt_response);
     let tts = FakeTts::new(tts_playing);
     let sink = FakeSink::new();
+    let _ = sink.safety.set(safety.clone());
     let ptt = PttState::new();
     let ptt_query = PttState::as_query(ptt.clone());
     let session = Session::new(
@@ -272,15 +307,41 @@ fn stop_word_boundary_is_exact() {
     h.cleanup();
 }
 
+/// A halted session used to stop listening, so a spoken "resume" could
+/// never be heard. Now it listens and acts on "resume" alone.
 #[test]
-fn halted_session_ignores_more_input() {
+fn halted_session_hears_only_resume() {
     let mut h = harness("halted", "open explorer", false, VoiceSettings::default());
     h.safety.halt("pre-halted").unwrap();
     feed_frames(&mut h, &fixture_samples("speech_known.wav"));
     h.session.flush_stream();
     h.session.typed_input("open explorer");
-    assert_eq!(h.count("speech_start"), 0, "halted session does not listen");
+    h.session.typed_input("yes");
     assert!(h.turns().is_empty(), "halted session submits nothing");
+    assert!(h.sink.commands.lock().unwrap().is_empty(), "and answers nothing");
+    assert!(h.safety.is_halted());
+
+    // The same mic path, now hearing "Resume.": the halt ends.
+    *h.stt.response.lock().unwrap() = "Resume.".into();
+    feed_frames(&mut h, &fixture_samples("speech_known.wav"));
+    h.session.flush_stream();
+    assert_eq!(*h.sink.commands.lock().unwrap(), vec!["resume"]);
+    assert!(!h.safety.is_halted(), "spoken resume ended the halt");
+    h.cleanup();
+}
+
+#[test]
+fn yes_and_no_answer_the_waiting_action_and_are_never_turns() {
+    let mut h = harness("yes-no", "", false, VoiceSettings::default());
+    h.session.typed_input("yes"); // nothing waits: dropped, logged
+    assert!(h.turns().is_empty());
+    assert_eq!(h.count("answer_unused"), 1);
+    h.sink.waiting.store(true, Ordering::SeqCst);
+    h.session.typed_input("No.");
+    assert_eq!(*h.sink.commands.lock().unwrap(), vec!["no"]);
+    assert!(h.turns().is_empty(), "an answer is not a task");
+    h.session.typed_input("yes, open the other one");
+    assert_eq!(h.turns().len(), 1, "a sentence with yes in it is a request");
     h.cleanup();
 }
 
@@ -377,11 +438,37 @@ fn speak_reply_chunks_and_respects_halt() {
     assert!(!dispatches.iter().any(|d| d.contains("secret")), "cleaned: {dispatches:?}");
     drop(dispatches);
 
-    // Halted: nothing more is spoken.
+    // Halted: nothing more is spoken, except an announcement.
     h.safety.halt("x").unwrap();
     let before = h.tts.dispatches.lock().unwrap().len();
     h.session.speak_reply("More words.");
     assert_eq!(h.tts.dispatches.lock().unwrap().len(), before);
+    h.session.speaker().announce("Stopped.");
+    assert_eq!(h.tts.dispatches.lock().unwrap().last().map(String::as_str), Some("Stopped."));
+    h.cleanup();
+}
+
+/// The stop flag used to outlive the reply it stopped: after one barge-in
+/// every later reply was refused.
+#[test]
+fn a_reply_after_a_barge_in_is_spoken() {
+    let mut h = harness("after-stop", "", false, VoiceSettings::default());
+    h.tts.stop_playback();
+    h.session.speak_reply("Still here.");
+    assert_eq!(*h.tts.dispatches.lock().unwrap(), vec!["Still here."]);
+    h.cleanup();
+}
+
+/// Spoken "stop": playback stops BEFORE the halt, so the halt's own
+/// "Stopped" (said by a halt hook in the app) is not cut off.
+#[test]
+fn spoken_stop_silences_before_it_halts() {
+    let mut h = harness("stop-order", "", false, VoiceSettings::default());
+    let speaker = h.session.speaker();
+    h.safety.add_hook(Arc::new(move |_| speaker.announce("Stopped.")));
+    h.session.typed_input("stop");
+    assert!(h.safety.is_halted());
+    assert_eq!(*h.tts.dispatches.lock().unwrap(), vec!["Stopped."], "the announcement got through");
     h.cleanup();
 }
 

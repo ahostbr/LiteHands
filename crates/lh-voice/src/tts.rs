@@ -41,10 +41,14 @@ pub enum TtsDispatch {
 
 /// One speech output path. `stop_playback` MUST be callable from another
 /// thread while `dispatch` is mid-utterance — that is the barge-in path.
+/// A stop lasts until the next [`TtsBackend::new_utterance`]: it ends the
+/// reply being spoken, not speech for good.
 pub trait TtsBackend: Send + Sync {
     fn dispatch(&self, chunk: &str) -> TtsDispatch;
     fn stop_playback(&self);
     fn playing(&self) -> bool;
+    /// A new reply starts: clear an earlier stop.
+    fn new_utterance(&self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +459,12 @@ impl TtsBackend for VoiceApiBackend {
     fn playing(&self) -> bool {
         self.sink.playing()
     }
+
+    /// Without this the flag stayed set after the first barge-in and every
+    /// later reply was refused: LiteHands went mute for good.
+    fn new_utterance(&self) {
+        self.stop_requested.store(false, Ordering::SeqCst);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +621,12 @@ impl TtsBackend for SapiBackend {
 
     fn playing(&self) -> bool {
         self.playing.load(Ordering::SeqCst)
+    }
+
+    /// Same trap as the Voice API backend: a stop while nothing played
+    /// left `dispatch` refusing everything.
+    fn new_utterance(&self) {
+        self.stop_requested.store(false, Ordering::SeqCst);
     }
 }
 

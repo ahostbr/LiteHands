@@ -50,8 +50,25 @@ impl AudioCapture for WavStreamCapture {
     }
 }
 
-/// cpal microphone capture: 16 kHz mono, f32 or i16 device format converted
-/// to i16. Blocking reads off an mpsc fed by the device callback.
+/// Interleaved device samples (`channels`, `rate` Hz) → 16 kHz mono: average
+/// the channels, then resample linearly. Per callback chunk; the seam
+/// between chunks is inaudible to the speech detector and STT.
+pub fn to_16k_mono(interleaved: &[i16], channels: u16, rate: u32) -> Vec<i16> {
+    let channels = usize::from(channels.max(1));
+    let mono: Vec<i16> = if channels == 1 {
+        interleaved.to_vec()
+    } else {
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| (frame.iter().map(|&s| i32::from(s)).sum::<i32>() / channels as i32) as i16)
+            .collect()
+    };
+    crate::tts::resample_linear(&mono, rate, 16000)
+}
+
+/// cpal microphone capture: 16 kHz mono when the device offers it, else the
+/// device's own format converted ([`to_16k_mono`]); f32 or i16 samples.
+/// Blocking reads off an mpsc fed by the device callback.
 ///
 /// Constructing this OPENS THE MICROPHONE — tests must never do it
 /// (Sentinel WS4 rule); they use [`WavStreamCapture`] or feed the session.
@@ -77,27 +94,32 @@ pub mod mic {
                 .default_input_device()
                 .ok_or_else(|| "no default input device".to_string())?;
 
-            // Find a supported config at 16 kHz mono, f32 or i16.
+            // 16 kHz mono f32/i16 if the device offers it; most USB and
+            // onboard mics offer only 44.1/48 kHz, often stereo, so the
+            // device default is converted instead of refused.
             let configs = device
                 .supported_input_configs()
                 .map_err(|e| format!("supported_input_configs: {e}"))?;
-            let mut chosen: Option<(cpal::SupportedStreamConfig, cpal::SampleFormat)> = None;
-            for range in configs {
-                if range.channels() == 1
-                    && range.min_sample_rate() <= 16000
-                    && range.max_sample_rate() >= 16000
-                {
-                    let fmt = range.sample_format();
-                    if fmt == cpal::SampleFormat::F32 || fmt == cpal::SampleFormat::I16 {
-                        let config = range.with_sample_rate(16000);
-                        chosen = Some((config, fmt));
-                        break;
-                    }
-                }
+            let usable = |f: cpal::SampleFormat| f == cpal::SampleFormat::F32 || f == cpal::SampleFormat::I16;
+            let native = configs
+                .filter(|r| {
+                    r.channels() == 1
+                        && r.min_sample_rate() <= 16000
+                        && r.max_sample_rate() >= 16000
+                        && usable(r.sample_format())
+                })
+                .map(|r| r.with_sample_rate(16000))
+                .next();
+            let config = match native {
+                Some(config) => config,
+                None => device.default_input_config().map_err(|e| format!("default_input_config: {e}"))?,
+            };
+            let fmt = config.sample_format();
+            if !usable(fmt) {
+                return Err(format!("the default input device gives {fmt:?} samples; f32 or i16 is needed"));
             }
-            let (config, fmt) = chosen.ok_or_else(|| {
-                "no 16 kHz mono f32/i16 input config on the default device".to_string()
-            })?;
+            let channels = config.channels();
+            let rate = config.sample_rate();
 
             let (tx, rx): (Sender<Vec<i16>>, Receiver<Vec<i16>>) = channel();
             let stream = match fmt {
@@ -109,7 +131,8 @@ pub mod mic {
                                 .iter()
                                 .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
                                 .collect();
-                            let _ = tx.send(chunk); // callback side: device gone = fine to drop
+                            // callback side: device gone = fine to drop
+                            let _ = tx.send(super::to_16k_mono(&chunk, channels, rate));
                         },
                         |e| eprintln!("lh-voice mic error: {e}"),
                         None,
@@ -121,7 +144,7 @@ pub mod mic {
                     let stream = device.build_input_stream(
                         config.config(),
                         move |data: &[i16], _| {
-                            let _ = tx.send(data.to_vec());
+                            let _ = tx.send(super::to_16k_mono(data, channels, rate));
                         },
                         |e| eprintln!("lh-voice mic error: {e}"),
                         None,
@@ -179,6 +202,19 @@ mod tests {
         assert_eq!(cap.read(&mut buf).unwrap(), 2);
         assert_eq!(&buf[..2], &[4, 5]);
         assert_eq!(cap.read(&mut buf).unwrap(), 0, "exhausted");
+    }
+
+    #[test]
+    fn device_audio_becomes_16k_mono() {
+        // 48 kHz stereo, 30 ms: left 1000, right 3000 → mono 2000, 480 samples.
+        let stereo: Vec<i16> = (0..1440).flat_map(|_| [1000i16, 3000]).collect();
+        let mono = to_16k_mono(&stereo, 2, 48000);
+        assert_eq!(mono.len(), 480);
+        assert!(mono.iter().all(|&s| s == 2000), "channels averaged");
+        // Already 16 kHz mono: unchanged.
+        assert_eq!(to_16k_mono(&[1, 2, 3], 1, 16000), vec![1, 2, 3]);
+        // 44.1 kHz mono → about 16/44.1 as many samples.
+        assert_eq!(to_16k_mono(&vec![0i16; 4410], 1, 44100).len(), 1600);
     }
 
     #[test]

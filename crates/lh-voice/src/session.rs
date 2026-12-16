@@ -2,6 +2,14 @@
 //! barge-in (T4.5), the spoken "stop" → [`lh_act::safety::Safety::halt`]
 //! rule, and typed chat on the same turn path (T4.6).
 //!
+//! Commands said (or typed) alone: "stop" halts; while halted, "resume" is
+//! the only word acted on; "yes" / "no" answer the action waiting in
+//! Confirm mode. A halted session keeps listening so it can hear "resume".
+//!
+//! Speaking goes through [`Speaker`], which the app runs on a thread of its
+//! own: a reply blocks while it plays, and the mic must keep being read so
+//! barge-in can fire.
+//!
 //! Threading: `Session` is single-threaded and synchronous — `feed` runs on
 //! whatever thread delivers mic frames (WS5 wires the capture loop),
 //! `typed_input` on the UI thread. If both can fire concurrently, the caller
@@ -36,6 +44,76 @@ pub enum TurnSource {
 /// WS5 wires this to the model; tests record.
 pub trait TurnSink: Send + Sync {
     fn submit_turn(&self, text: String, source: TurnSource);
+    /// "resume" while halted. The app refuses while the halted task ends.
+    fn resume(&self) -> Result<(), String> {
+        Err("resume is not wired".to_string())
+    }
+    /// "yes" / "no" to the action waiting in Confirm mode; an error when
+    /// nothing waits.
+    fn answer(&self, _yes: bool) -> Result<(), String> {
+        Err("nothing is waiting for a yes".to_string())
+    }
+}
+
+/// Speaks replies. Cheap to clone; safe on any thread.
+#[derive(Clone)]
+pub struct Speaker {
+    log: Arc<Log>,
+    safety: Arc<Safety>,
+    tts: Arc<dyn TtsBackend>,
+}
+
+impl Speaker {
+    pub fn new(log: Arc<Log>, safety: Arc<Safety>, tts: Arc<dyn TtsBackend>) -> Self {
+        Self { log, safety, tts }
+    }
+
+    /// Speak a reply: cleaned, sentence-chunked, dispatched chunk by chunk.
+    /// `Unavailable` means the rest falls silent and is logged. A chunk
+    /// that was maybe delivered is NEVER replayed (litesuite_tts semantics).
+    /// Nothing is said while halted.
+    pub fn speak(&self, text: &str) {
+        self.say(text, true);
+    }
+
+    /// Say a short status line even while halted ("Stopped.").
+    pub fn announce(&self, text: &str) {
+        self.say(text, false);
+    }
+
+    pub fn stop(&self) {
+        self.tts.stop_playback();
+    }
+
+    fn say(&self, text: &str, quiet_when_halted: bool) {
+        let halted = || quiet_when_halted && self.safety.is_halted();
+        if halted() {
+            return;
+        }
+        let cleaned = clean_for_speech(text, 600);
+        if cleaned.is_empty() {
+            return;
+        }
+        // A barge-in or halt stopped the previous reply, not this one.
+        self.tts.new_utterance();
+        for chunk in chunk_sentences(&cleaned) {
+            if halted() {
+                break;
+            }
+            match self.tts.dispatch(&chunk) {
+                TtsDispatch::Spoken => {}
+                TtsDispatch::Unavailable => {
+                    let _ = self.log.emit(
+                        lh_log::Stage::Voice,
+                        "tts_unavailable",
+                        serde_json::json!({ "chunk_len": chunk.len() }),
+                    );
+                    break;
+                }
+                TtsDispatch::RefusedUncertain => break,
+            }
+        }
+    }
 }
 
 pub struct Session {
@@ -83,6 +161,10 @@ impl Session {
         &self.settings
     }
 
+    pub fn speaker(&self) -> Speaker {
+        Speaker::new(self.log.clone(), self.safety.clone(), self.tts.clone())
+    }
+
     pub fn set_mode(&mut self, mode: ListenMode) {
         self.settings.mode = mode;
         // A mode switch resets the detector: PTT frames must not leak into
@@ -92,12 +174,9 @@ impl Session {
         self.pending.clear();
     }
 
-    /// Feed one chunk of 16 kHz mono mic samples.
+    /// Feed one chunk of 16 kHz mono mic samples. While halted it still
+    /// listens, for "resume" (see [`Session::on_text`]).
     pub fn feed(&mut self, samples: &[i16]) {
-        if self.safety.is_halted() {
-            return; // halt is terminal for this task (WS3 D7)
-        }
-
         // PTT gating (T4.2): in Ptt mode the mic only collects while held;
         // releasing mid-utterance closes it.
         if self.settings.mode == ListenMode::Ptt && !(self.ptt_held)() {
@@ -148,9 +227,6 @@ impl Session {
     /// End of stream (device stopped, task finished): close an open
     /// utterance so the last words are not dropped.
     pub fn flush_stream(&mut self) {
-        if self.safety.is_halted() {
-            return;
-        }
         // Pad the partial frame so the detector sees whole frames.
         if !self.pending.is_empty() {
             let take = self.pending.len();
@@ -178,41 +254,13 @@ impl Session {
     /// T4.6 typed chat: the same turn path as a final transcript. The
     /// spoken-"stop" rule applies here too (same `on_text`).
     pub fn typed_input(&mut self, text: &str) {
-        if self.safety.is_halted() {
-            return;
-        }
         self.on_text(text.to_string(), TurnSource::Typed);
     }
 
-    /// Speak a reply: cleaned, sentence-chunked, dispatched chunk by chunk.
-    /// `Unavailable` on the first chunk means the whole utterance falls to
-    /// the fallback backend (WS5 wires it; v1 logs and stops). A chunk that
-    /// was maybe delivered is NEVER replayed (litesuite_tts semantics).
+    /// Speak a reply on this thread. The app uses [`Session::speaker`] on
+    /// a thread of its own instead, so the mic keeps being read.
     pub fn speak_reply(&mut self, text: &str) {
-        if self.safety.is_halted() {
-            return;
-        }
-        let cleaned = clean_for_speech(text, 600);
-        if cleaned.is_empty() {
-            return;
-        }
-        for chunk in chunk_sentences(&cleaned) {
-            if self.safety.is_halted() {
-                break;
-            }
-            match self.tts.dispatch(&chunk) {
-                TtsDispatch::Spoken => {}
-                TtsDispatch::Unavailable => {
-                    let _ = self.log.emit(
-                        lh_log::Stage::Voice,
-                        "tts_unavailable",
-                        serde_json::json!({ "chunk_len": chunk.len() }),
-                    );
-                    break;
-                }
-                TtsDispatch::RefusedUncertain => break,
-            }
-        }
+        self.speaker().speak(text);
     }
 
     // -- internals ----------------------------------------------------------
@@ -253,26 +301,39 @@ impl Session {
         self.on_text(text, TurnSource::Voice);
     }
 
-    /// The shared turn path: spoken/typed "stop" alone halts (T4.5);
-    /// anything else is a turn.
+    /// The shared turn path. A command word said alone (whitespace,
+    /// punctuation and case ignored; "stop, please" is a request, not the
+    /// word): "stop" halts; while halted only "resume" is acted on; "yes" /
+    /// "no" answer the waiting action. Anything else is a turn.
     fn on_text(&mut self, text: String, source: TurnSource) {
         let cleaned = text.trim();
         if cleaned.is_empty() {
             return;
         }
-        // "stop" alone: strip whitespace and surrounding punctuation, compare
-        // case-insensitively. "stop, please" is NOT the stop word.
-        let letters: String = cleaned
+        let word: String = cleaned
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect::<String>()
             .to_lowercase();
-        if letters == "stop" {
-            // Safety first: halt immediately (idempotent, WS3), THEN silence
-            // the current utterance. WS5's "Stopped" TTS must be dispatched
-            // after this point or on a separate channel, or it dies here.
-            let _ = self.safety.halt("spoken stop");
+        if self.safety.is_halted() {
+            if word == "resume" {
+                if let Err(e) = self.sink.resume() {
+                    let _ = self.log.emit(lh_log::Stage::Voice, "resume_refused", serde_json::json!({ "error": e }));
+                }
+            }
+            return;
+        }
+        if word == "stop" {
+            // Silence the reply first, then halt: the halt's own hooks say
+            // "Stopped", and a stop after them would cut that off.
             self.tts.stop_playback();
+            let _ = self.safety.halt("spoken stop");
+            return;
+        }
+        if word == "yes" || word == "no" {
+            if let Err(e) = self.sink.answer(word == "yes") {
+                let _ = self.log.emit(lh_log::Stage::Voice, "answer_unused", serde_json::json!({ "error": e }));
+            }
             return;
         }
         self.sink.submit_turn(cleaned.to_string(), source);

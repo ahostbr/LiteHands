@@ -31,9 +31,8 @@ use lh_perceive::monitors::Layout;
 use lh_voice::capture::AudioCapture;
 use lh_voice::capture::mic::CpalCapture;
 use lh_voice::modes::{ListenMode, PttKey, VoiceSettings};
-use lh_voice::session::{Session, TurnSink, TurnSource};
+use lh_voice::session::{Session, Speaker, TurnSink, TurnSource};
 use lh_voice::stt::{SttTransport, WhisperCpp};
-use lh_voice::tts::{SapiBackend, TtsBackend, VoiceApiBackend};
 
 /// Frame cadence for the "what it sees" thumbnails.
 pub const FRAME_INTERVAL_MS: u64 = 800;
@@ -288,8 +287,8 @@ pub fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
 
 /// Commands to the single-threaded voice session thread (WS4's Session is
 /// not Sync; the thread owns it and serializes mic frames against commands).
+/// Speaking is not one of them: it has its own thread (see `start_voice`).
 pub enum VoiceCommand {
-    Speak(String),
     Typed(String),
     SetMode(ListenMode),
     Quit,
@@ -310,6 +309,22 @@ impl TurnSink for VoiceSink {
         let task_id = uuid::Uuid::now_v7().to_string();
         self.rt.submit_spawn(task_id, text, src);
     }
+
+    fn resume(&self) -> Result<(), String> {
+        self.rt.resume("voice")
+    }
+
+    fn answer(&self, yes: bool) -> Result<(), String> {
+        self.rt.runner.answer(None, yes).map(|_| ())
+    }
+}
+
+/// What the speaker thread says.
+enum Say {
+    /// A task's answer; silent while halted.
+    Reply(String),
+    /// A status line said even while halted ("Stopped.").
+    Announce(String),
 }
 
 fn voice_loop(
@@ -323,7 +338,6 @@ fn voice_loop(
         // Commands first, with a short timeout so a blocking mic read can
         // never starve them for long.
         match cmd_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(VoiceCommand::Speak(t)) => session.speak_reply(&t),
             Ok(VoiceCommand::Typed(t)) => session.typed_input(&t),
             Ok(VoiceCommand::SetMode(m)) => session.set_mode(m),
             Ok(VoiceCommand::Quit) => break,
@@ -342,7 +356,6 @@ fn voice_loop(
         // Commands that arrived during the read.
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                VoiceCommand::Speak(t) => session.speak_reply(&t),
                 VoiceCommand::Typed(t) => session.typed_input(&t),
                 VoiceCommand::SetMode(m) => session.set_mode(m),
                 VoiceCommand::Quit => {
@@ -392,6 +405,7 @@ pub struct Runtime {
     pub ptt_held: Arc<AtomicBool>,
     ptt_installed: AtomicBool,
     voice_tx: Mutex<Option<Sender<VoiceCommand>>>,
+    speaker_tx: Mutex<Option<Sender<Say>>>,
 }
 
 impl Runtime {
@@ -435,6 +449,7 @@ impl Runtime {
             ptt_held: Arc::new(AtomicBool::new(false)),
             ptt_installed: AtomicBool::new(false),
             voice_tx: Mutex::new(None),
+            speaker_tx: Mutex::new(None),
         }))
     }
 
@@ -578,7 +593,7 @@ impl Runtime {
     pub fn submit_spawn(&self, task_id: String, transcript: String, source: &str) {
         let input = self.submit(&task_id, &transcript, source);
         let l = self.loop_cell.read().unwrap().clone();
-        let voice_tx = self.voice_tx.lock().unwrap().clone();
+        let speaker_tx = self.speaker_tx.lock().unwrap().clone();
         let log = self.log.clone();
         let tid = task_id.clone();
         let tid_err = task_id.clone();
@@ -587,8 +602,8 @@ impl Runtime {
             .spawn(move || match l.run_task(input) {
                 Ok(TaskOutcome::Completed { text }) => {
                     if !text.is_empty() {
-                        if let Some(tx) = voice_tx {
-                            let _ = tx.send(VoiceCommand::Speak(text));
+                        if let Some(tx) = speaker_tx {
+                            let _ = tx.send(Say::Reply(text));
                         }
                     }
                 }
@@ -683,10 +698,33 @@ impl Runtime {
                 ..Default::default()
             }
         };
-        let tts: Arc<dyn TtsBackend> = match VoiceApiBackend::new() {
-            Ok(b) => Arc::new(b),
-            Err(_) => Arc::new(SapiBackend::new()?),
-        };
+        // LiteSuite's Voice API when it answers its health check, SAPI
+        // otherwise (before, SAPI was used only when no speaker existed).
+        let tts = lh_voice::tts::build_backend()?;
+
+        // Replies are spoken on their own thread: speaking blocks, and the
+        // voice thread must keep reading the mic so barge-in can fire.
+        let speaker = Speaker::new(self.log.clone(), self.safety.clone(), tts.clone());
+        let (say_tx, say_rx) = channel::<Say>();
+        let thread_speaker = speaker.clone();
+        std::thread::Builder::new()
+            .name("lh-speak".into())
+            .spawn(move || {
+                while let Ok(say) = say_rx.recv() {
+                    match say {
+                        Say::Reply(text) => thread_speaker.speak(&text),
+                        Say::Announce(text) => thread_speaker.announce(&text),
+                    }
+                }
+            })
+            .map_err(|e| format!("speaker thread: {e}"))?;
+        *self.speaker_tx.lock().unwrap() = Some(say_tx.clone());
+        // T3.6: a halt cuts the reply off and says "Stopped".
+        self.safety.add_hook(Arc::new(move |_| {
+            speaker.stop();
+            let _ = say_tx.send(Say::Announce("Stopped.".to_string()));
+        }));
+
         let held = self.ptt_held.clone();
         let log = self.log.clone();
         let safety = self.safety.clone();
@@ -972,6 +1010,29 @@ mod tests {
         assert!(!text.contains("\"request\""), "no request was made: {text}");
         rt.resume("test").unwrap();
         rt.accepts_tasks().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A spoken "yes" reaches the runner's pending slot. (Spoken "resume"
+    /// goes to Runtime::resume, which re-arms the real keyboard hook, so no
+    /// ungated test calls it.)
+    #[test]
+    fn voice_sink_answers_through_the_runner() {
+        let (rt, _log, dir) = test_rt("voice-sink");
+        let sink = VoiceSink { rt: rt.clone() };
+        assert!(sink.answer(true).unwrap_err().contains("nothing is waiting"));
+        rt.apply_mode(json!({ "act": "confirm" })).unwrap();
+        let runner = rt.runner.clone();
+        // Typing is the one action whose input never reaches SendInput here:
+        // the answer is "no", so nothing is typed.
+        let typing = std::thread::spawn(move || runner.type_text("x"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rt.runner.pending().is_none() {
+            assert!(std::time::Instant::now() < deadline, "nothing became pending");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sink.answer(false).unwrap();
+        assert!(typing.join().unwrap().unwrap_err().contains("declined"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
