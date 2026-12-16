@@ -357,6 +357,22 @@ fn voice_loop(
 }
 
 // ---------------------------------------------------------------------------
+// --script: the harness contract (harness/src/runner.rs)
+// ---------------------------------------------------------------------------
+
+/// What the app reads from a suite task file. The harness owns the rest
+/// (checks, setup, vars), so unknown fields are ignored here.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Script {
+    pub id: String,
+    pub spoken: String,
+}
+
+pub fn parse_script(text: &str) -> Result<Script, String> {
+    toml::from_str(text).map_err(|e| format!("task file: {e}"))
+}
+
+// ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
 
@@ -533,6 +549,26 @@ impl Runtime {
             shots: self.frames.shots(),
             system: None,
         }
+    }
+
+    /// Whether a new task may start: not while halted (only an explicit
+    /// resume ends a halt) and not while one runs (D10). The `/task` route
+    /// answers with this instead of saying ok for a task that never runs.
+    pub fn accepts_tasks(&self) -> Result<(), String> {
+        if let Err(halted) = self.safety.check() {
+            return Err(format!("LiteHands is {halted}; resume it first"));
+        }
+        if self.loop_cell.read().unwrap().is_busy() {
+            return Err("a task is already running (one at a time)".to_string());
+        }
+        Ok(())
+    }
+
+    /// Run one task on this thread to its end: the `--script` path.
+    pub fn run_now(&self, task_id: &str, transcript: &str, source: &str) -> Result<TaskOutcome, String> {
+        let input = self.submit(task_id, transcript, source);
+        let l = self.loop_cell.read().unwrap().clone();
+        l.run_task(input)
     }
 
     /// Submit and run on a worker thread (D10: the loop itself enforces one
@@ -901,6 +937,42 @@ mod tests {
             assert!(is_loopback(local), "{local}");
         }
         assert!(!is_loopback("http://127example.com"), "a host named like loopback is not");
+    }
+
+    /// Every v1 suite file is a valid --script for the app.
+    #[test]
+    fn the_app_reads_every_suite_task_as_a_script() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/suite/v1");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let script = parse_script(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(!script.id.is_empty() && !script.spoken.is_empty(), "{}", path.display());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 5);
+        assert!(parse_script("id = \"x\"").unwrap_err().contains("spoken"));
+    }
+
+    /// /task used to say ok while halted; the task then never ran.
+    #[test]
+    fn a_halted_runtime_refuses_tasks_and_asks_no_server() {
+        let (rt, log, dir) = test_rt("halted");
+        rt.accepts_tasks().unwrap();
+        rt.safety.halt("test").unwrap();
+        let err = rt.accepts_tasks().unwrap_err();
+        assert!(err.contains("halted") && err.contains("resume"), "{err}");
+        // Even when run directly, the task ends at once as halted: the
+        // default Basalt backend is not asked for its model.
+        assert_eq!(rt.run_now("t-h", "go", "test").unwrap(), TaskOutcome::Halted);
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("\"outcome\":\"halted\""), "{text}");
+        assert!(!text.contains("\"request\""), "no request was made: {text}");
+        rt.resume("test").unwrap();
+        rt.accepts_tasks().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

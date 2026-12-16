@@ -2096,6 +2096,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "toml 0.8.23",
  "uuid",
 ]
 

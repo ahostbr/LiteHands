@@ -1,12 +1,13 @@
 // Release builds get no console window (tray app); debug keeps one.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::Manager;
 
-use litehands_app_lib::runtime::{AppSettings, Runtime};
+use litehands_app_lib::runtime::{AppSettings, Runtime, parse_script};
 
 use lh_act::safety::Safety;
 use lh_agent::control::{ControlApi, Controls, ModeSetter, TaskHandler};
@@ -22,8 +23,10 @@ struct Args {
     /// Force the window even when a LiteSuite bridge is detected.
     force_window: bool,
     port: Option<u16>,
-    token_file: Option<std::path::PathBuf>,
-    settings_file: Option<std::path::PathBuf>,
+    token_file: Option<PathBuf>,
+    settings_file: Option<PathBuf>,
+    /// Run one harness task file to its end and exit (implies headless).
+    script: Option<PathBuf>,
 }
 
 fn parse_args(argv: impl Iterator<Item = String>) -> Args {
@@ -34,6 +37,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         port: None,
         token_file: None,
         settings_file: None,
+        script: None,
     };
     let mut it = argv.peekable();
     while let Some(a) = it.next() {
@@ -56,10 +60,62 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
                     args.settings_file = Some(v.into());
                 }
             }
+            "--script" => {
+                if let Some(v) = it.next() {
+                    args.script = Some(v.into());
+                    args.headless = true;
+                }
+            }
             _ => {}
         }
     }
     args
+}
+
+/// `--script <task.toml>`, the harness contract (harness/src/runner.rs):
+/// log `speech_end` at injection, run the task to its `task_end`, exit 0 on
+/// pass and 1 otherwise. A `panic` line on stdin halts it like Shift+Esc.
+/// No control API and no window: a running LiteHands may hold the port.
+fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
+    let script = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| parse_script(&t)) {
+        Ok(script) => script,
+        Err(e) => {
+            eprintln!("LiteHands --script {}: {e}", path.display());
+            let _ = log.emit(lh_log::Stage::Task, "script_error", serde_json::json!({ "path": path.display().to_string(), "error": e }));
+            return 2;
+        }
+    };
+    let safety = rt.safety.clone();
+    let _ = std::thread::Builder::new().name("lh-stdin".into()).spawn(move || {
+        for line in std::io::stdin().lines() {
+            match line {
+                Ok(line) if line.trim() == "panic" => {
+                    let _ = safety.halt("panic (stdin)");
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let _ = log.speech_end(&script.spoken);
+    // Headless has no thumbnail loop to wait for: take the screens now.
+    match lh_perceive::capture::enumerate() {
+        Ok(layout) => rt.frames.refresh_from_layout(&layout),
+        Err(e) => {
+            let _ = log.emit(lh_log::Stage::Perceive, "capture_error", serde_json::json!({ "error": e }));
+        }
+    }
+    // Suite tasks name paths like harness/fixtures/form.html.
+    let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    let transcript = format!("{}\n\n(Relative paths are relative to {cwd}.)", script.spoken);
+    match rt.run_now(&script.id, &transcript, "script") {
+        Ok(lh_agent::agent::TaskOutcome::Completed { .. }) => 0,
+        Ok(_) => 1,
+        Err(e) => {
+            let _ = log.emit_task(&script.id, lh_log::Stage::Task, "task_rejected", serde_json::json!({ "error": e }));
+            1
+        }
+    }
 }
 
 /// T5.5 detection: the LiteSuite bridge answers on 127.0.0.1:7423.
@@ -100,10 +156,14 @@ fn main() {
         eprintln!("LiteHands overlay unavailable (no driving indicator): {e}");
         let _ = log.emit(lh_log::Stage::Task, "overlay_unavailable", serde_json::json!({ "error": e }));
     }
+    if let Some(script) = args.script.clone() {
+        std::process::exit(run_script(&rt, &log, &script));
+    }
 
     // -- control API (T5.4) -------------------------------------------------
     let rt_task = rt.clone();
     let task_handler: TaskHandler = Arc::new(move |id, transcript| {
+        rt_task.accepts_tasks()?;
         rt_task.submit_spawn(id, transcript, "api");
         Ok(())
     });
@@ -166,8 +226,9 @@ fn main() {
             // to "PTT never fires", logged, not fatal.
             let _ = rt.apply_mode(serde_json::json!({ "listen": "ptt" }));
         }
-        rt.start_capture_loop();
     }
+    // Every mode: headless API tasks need screens too.
+    rt.start_capture_loop();
 
     // -- Tauri ----------------------------------------------------------------
     tauri::Builder::default()
@@ -235,6 +296,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 "halt" => {
                     let _ = rt.safety.halt("tray");
                 }
+                "resume" => {
+                    if let Err(e) = rt.resume("tray") {
+                        let _ = rt.log.emit(lh_log::Stage::Task, "resume_refused", serde_json::json!({ "error": e }));
+                    }
+                }
                 _ => {}
             }
             // Refresh check states by replacing the menu content.
@@ -270,6 +336,7 @@ fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
     act_auto.set_checked(snap.act == "auto")?;
     act_confirm.set_checked(snap.act == "confirm")?;
     let halt = MenuItemBuilder::with_id("halt", "Halt").build(app)?;
+    let resume = MenuItemBuilder::with_id("resume", "Resume").enabled(rt.safety.is_halted()).build(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
 
     menu.append(&listen_always)?;
@@ -277,6 +344,7 @@ fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
     menu.append(&act_auto)?;
     menu.append(&act_confirm)?;
     menu.append(&halt)?;
+    menu.append(&resume)?;
     menu.append(&quit)?;
     Ok(menu)
 }

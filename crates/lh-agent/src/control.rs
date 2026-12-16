@@ -381,10 +381,11 @@ fn route_task(stream: &mut TcpStream, state: &ServerState, body: &[u8]) -> Resul
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-    // The handler must be non-blocking; its error becomes the answer.
+    // The handler must be non-blocking; its refusal (halted, busy) becomes
+    // a 409 the caller can show, never an ok for a task that will not run.
     match (state.task_handler)(task_id.clone(), transcript.to_string()) {
         Ok(()) => respond(stream, 200, &json!({ "ok": true, "task_id": task_id })),
-        Err(e) => respond(stream, 500, &json!({ "ok": false, "error": e })),
+        Err(e) => respond(stream, 409, &json!({ "ok": false, "error": e })),
     }
 }
 

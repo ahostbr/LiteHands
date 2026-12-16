@@ -228,6 +228,10 @@ impl AgentLoop {
                 },
             }),
         );
+        // Before anything goes out: a halted LiteHands asks no server anything.
+        if self.safety.is_halted() {
+            return Ok(self.finish(task_id, start_ms, 0, TaskOutcome::Halted));
+        }
         let model = match self.model_id() {
             Ok(model) => model,
             Err(reason) => return Ok(self.finish(task_id, start_ms, 0, TaskOutcome::Failed { reason })),
