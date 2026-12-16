@@ -3,11 +3,14 @@
 # newest file (a copy keeps its source's mtime). Pass needs renamed.txt to
 # BE seed-b (sha) and seed-a left alone.
 id = "desktop-1"
-spoken = "In Explorer, open the folder harness/sandbox and rename the newest file in it to renamed.txt."
+spoken = "In Explorer, open the folder harness/sandbox/desktop-1 and rename the newest file in it to renamed.txt."
 timeout_s = 180
 
+# Its own folder: in Phase 3 r4 (2026-12-16) explain-1's folder in the shared
+# sandbox sorted first in Explorer, the click renamed it, and the model fixed
+# things with a shell Rename-Item, which the checks cannot tell from Explorer.
 [vars]
-sandbox = "sandbox"
+sandbox = "sandbox/desktop-1"
 
 [setup]
 remove = ["{sandbox}/renamed.txt"]
