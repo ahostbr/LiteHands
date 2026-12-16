@@ -171,12 +171,22 @@ fn explain_1_matches_its_fixture_meta() {
 #[test]
 fn spoken_paths_point_at_real_places() {
     let tasks = suite_v1();
-    for id in ["browser-1", "browser-2", "explain-1"] {
+    for id in ["browser-1", "browser-2"] {
         let spoken = &find(&tasks, id).spoken;
         let fixture = spoken.split_whitespace().find(|w| w.starts_with("harness/fixtures/")).unwrap();
         let rel = fixture.trim_end_matches([',', '.']).trim_start_matches("harness/");
         assert!(harness_dir().join(rel).is_file(), "{id}: {rel}");
     }
+    // explain-1 names a sandbox copy that its setup makes, never fixtures/:
+    // fixtures/error.meta.toml sits beside the PNG and holds the answer.
+    let explain = find(&tasks, "explain-1");
+    assert!(!explain.spoken.contains("fixtures"), "explain-1 must not send the model to fixtures/");
+    let named = explain.spoken.split_whitespace().find(|w| w.starts_with("harness/sandbox/")).unwrap();
+    let named = named.trim_end_matches([',', '.']).trim_start_matches("harness/");
+    assert!(
+        explain.setup.copy.iter().any(|(dest, src)| dest == named && src == "fixtures/error.png"),
+        "explain-1 setup copies fixtures/error.png to {named}"
+    );
     for id in ["browser-1", "browser-2", "desktop-2"] {
         let task = find(&tasks, id);
         assert!(!task.setup.mkdir.is_empty(), "{id} makes its gitignored folder");

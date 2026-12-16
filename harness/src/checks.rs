@@ -81,7 +81,7 @@ pub fn evaluate(check: &Check, root: &Path, vars: &std::collections::BTreeMap<St
         }
         Check::PointInRect { x, y, w, h } => {
             // Geometry: any act line of this run that points somewhere
-            // inside the rect: a point or click, or a mark drawn on the
+            // inside the rect: a point (not a click), or a mark drawn on the
             // overlay (ring centre, arrow tip, box centre) — pointing "with
             // the marker" is pointing. Run-scoped: the suite runs one task
             // at a time.
@@ -116,15 +116,17 @@ pub fn evaluate(check: &Check, root: &Path, vars: &std::collections::BTreeMap<St
     }
 }
 
-/// Where an act line points, in desktop pixels: point/click at (x, y); a
-/// drawn ring at (x, y), an arrow at its tip, a box at its centre.
+/// Where an act line points, in desktop pixels: a point at (x, y); a drawn
+/// ring at (x, y), an arrow at its tip, a box at its centre. A click is not
+/// pointing: the first Phase 3 run passed on a focus click at the screen
+/// centre, which lies inside explain-1's error box by geometry.
 fn pointed_at(entry: &Entry) -> Option<(i32, i32)> {
     if entry.stage != Stage::Act {
         return None;
     }
     let xy = |v: &serde_json::Value| Some((v["x"].as_i64()? as i32, v["y"].as_i64()? as i32));
     match entry.event.as_str() {
-        events::POINT | events::CLICK => xy(&entry.data),
+        events::POINT => xy(&entry.data),
         events::DRAW => {
             let at = xy(&entry.data)?;
             match (entry.data["kind"].as_str()?, xy(&entry.data["to"])) {
@@ -277,7 +279,7 @@ mod tests {
         assert!(check(draw_entry(json!({ "kind": "box", "x": 450, "y": 310, "to": { "x": 830, "y": 490 } }))), "box centre");
         let mut click = point_entry(600, 400);
         click.event = events::CLICK.into();
-        assert!(check(click));
+        assert!(!check(click), "a click is not pointing (a focus click at screen centre passed run 1)");
         let mut other = point_entry(600, 400);
         other.event = events::SCROLL.into();
         assert!(!check(other), "a scroll is not pointing");

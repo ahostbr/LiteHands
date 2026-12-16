@@ -6,8 +6,15 @@
 # as a browser shows the 1280x800 image at natural size, centred, fullscreen
 # on the 3440x1440 primary at 100% scaling (error.meta.toml [screen_box]).
 id = "explain-1"
-spoken = "Open the file harness/fixtures/error.png in the default browser, make the browser fullscreen on the main monitor with F11, and answer: why is this erroring? Point at what is wrong."
+#
+# The model gets a COPY in the gitignored sandbox, never the fixtures path:
+# fixtures/ also holds error.meta.toml, which carries the answer, and run 1
+# of Phase 3 (2026-12-16) listed fixtures/ and read it before looking.
+spoken = "Open the file harness/sandbox/explain-1/error.png in the default browser, make the browser fullscreen on the main monitor with F11, and answer: why is this erroring? Point at what is wrong."
 timeout_s = 180
+
+[setup]
+copy = [["sandbox/explain-1/error.png", "fixtures/error.png"]]
 
 [[check]]
 kind = "answer_contains"
