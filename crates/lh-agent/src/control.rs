@@ -1,7 +1,8 @@
 //! T5.4 local control API: LiteHands listens on 127.0.0.1 (default 7480)
 //! with a bearer token in `%LOCALAPPDATA%\LiteHands\token`.
 //!
-//! Routes: `POST /task`, `POST /halt`, `GET /state`, `GET /events` (SSE
+//! Routes: `POST /task`, `POST /halt`, `POST /resume`, `POST /confirm`,
+//! `POST /mode`, `GET /state`, `GET /frame/<id>`, `GET /events` (SSE
 //! streaming lh-log lines). Both the Tauri UI and LiteSuite use this API.
 //!
 //! Hand-rolled on purpose: four fixed routes, no framework dependency
@@ -60,6 +61,24 @@ pub trait FrameProvider: Send + Sync {
     fn latest_png(&self, monitor: u32) -> Option<Vec<u8>>;
 }
 
+/// Answers the action waiting for a yes: (id it must be, yes?) → what was
+/// answered, as JSON.
+pub type ConfirmHandler =
+    Arc<dyn Fn(Option<u64>, bool) -> Result<serde_json::Value, String> + Send + Sync>;
+/// Ends a halt; refuses while the halted task is still ending.
+pub type ResumeHandler = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// The action waiting for a yes, as JSON, for `/state`.
+pub type PendingProvider = Arc<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
+
+/// Handlers the app injects beyond tasks and modes. A route whose handler
+/// is absent answers 501.
+#[derive(Clone, Default)]
+pub struct Controls {
+    pub confirm: Option<ConfirmHandler>,
+    pub resume: Option<ResumeHandler>,
+    pub pending: Option<PendingProvider>,
+}
+
 pub struct ControlApi {
     port: u16,
     token_path: PathBuf,
@@ -79,7 +98,7 @@ impl ControlApi {
         port: u16,
         token_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::start_full(log, safety, task_handler, None, None, None, port, token_path)
+        Self::start_full(log, safety, task_handler, None, None, None, port, token_path, Controls::default())
     }
 
     /// Full start: the app shell injects the mode setter (T5.3 mode strip)
@@ -95,6 +114,7 @@ impl ControlApi {
         frame_provider: Option<Arc<dyn FrameProvider>>,
         port: u16,
         token_path: Option<PathBuf>,
+        controls: Controls,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| format!("control api bind: {e}"))?;
@@ -118,6 +138,7 @@ impl ControlApi {
             mode_setter,
             modes: Arc::new(Mutex::new(initial_modes)),
             frame_provider,
+            controls,
             token,
             port: actual_port,
             shutdown: shutdown.clone(),
@@ -170,6 +191,7 @@ struct ServerState {
     mode_setter: Option<ModeSetter>,
     modes: Arc<Mutex<Option<ModeSnapshot>>>,
     frame_provider: Option<Arc<dyn FrameProvider>>,
+    controls: Controls,
     token: String,
     port: u16,
     shutdown: Arc<AtomicBool>,
@@ -324,6 +346,14 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<(), S
             let _ = state.safety.halt("control-api");
             respond(&mut stream, 200, &json!({ "ok": true, "halted": true, "already_halted": already }))
         }
+        ("POST", "/resume") => match &state.controls.resume {
+            None => respond(&mut stream, 501, &json!({ "error": "resume is not wired in this build" })),
+            Some(resume) => match resume() {
+                Ok(()) => respond(&mut stream, 200, &json!({ "ok": true, "halted": state.safety.is_halted() })),
+                Err(e) => respond(&mut stream, 409, &json!({ "ok": false, "error": e })),
+            },
+        },
+        ("POST", "/confirm") => route_confirm(&mut stream, state, &body),
         ("POST", "/mode") => route_mode(&mut stream, state, &body),
         ("GET", "/state") => respond(&mut stream, 200, &state_snapshot(state)),
         ("GET", p) if p.starts_with("/frame/") => {
@@ -470,7 +500,29 @@ fn state_snapshot(state: &ServerState) -> serde_json::Value {
     if let Some(provider) = &state.frame_provider {
         v["monitors"] = json!(provider.monitor_ids());
     }
+    if let Some(pending) = &state.controls.pending {
+        v["pending"] = pending().unwrap_or(serde_json::Value::Null);
+    }
     v
+}
+
+/// `{"yes": true|false, "id"?: n}`: 409 when nothing (or another action) is
+/// waiting, so a stray yes is visible to the caller instead of lost.
+fn route_confirm(stream: &mut TcpStream, state: &ServerState, body: &[u8]) -> Result<(), String> {
+    let Some(confirm) = state.controls.confirm.clone() else {
+        return respond(stream, 501, &json!({ "error": "confirm is not wired in this build" }));
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("confirm body is not JSON: {e}"))?;
+    let yes = parsed
+        .get("yes")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| "confirm body needs \"yes\": true or false".to_string())?;
+    let id = parsed.get("id").and_then(|v| v.as_u64());
+    match confirm(id, yes) {
+        Ok(answered) => respond(stream, 200, &json!({ "ok": true, "answered": answered })),
+        Err(e) => respond(stream, 409, &json!({ "ok": false, "error": e })),
+    }
 }
 
 fn route_mode(stream: &mut TcpStream, state: &ServerState, body: &[u8]) -> Result<(), String> {
@@ -727,6 +779,7 @@ mod tests {
             Some(Arc::new(FakeFrames)),
             0,
             Some(dir.join("token")),
+            Controls::default(),
         )
         .unwrap();
         let port = api.port();
@@ -777,6 +830,76 @@ mod tests {
             resp.contains("Access-Control-Allow-Origin: *"),
             "preflight CORS: {resp}"
         );
+
+        api.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// /confirm answers only a waiting action (409 otherwise), /resume ends a
+    /// halt or says why not, and /state shows what is waiting.
+    #[test]
+    fn confirm_and_resume_routes() {
+        let dir = std::env::temp_dir().join("lh-agent-control-confirm");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("control-confirm", &dir).unwrap());
+        let safety = Safety::new(log.clone(), None);
+        let waiting = Arc::new(Mutex::new(Some(json!({ "id": 4, "summary": "Left click at 1, 2" }))));
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let (w1, w2, a1) = (waiting.clone(), waiting.clone(), answers.clone());
+        let resume_safety = safety.clone();
+        let busy = Arc::new(Mutex::new(true));
+        let busy2 = busy.clone();
+        let controls = Controls {
+            confirm: Some(Arc::new(move |id, yes| {
+                let mut w = w1.lock().unwrap();
+                let Some(p) = w.clone() else { return Err("nothing is waiting for a yes".into()) };
+                if id.is_some_and(|id| Some(id) != p["id"].as_u64()) {
+                    return Err("another action is waiting".into());
+                }
+                a1.lock().unwrap().push(yes);
+                *w = None;
+                Ok(p)
+            })),
+            resume: Some(Arc::new(move || {
+                if *busy2.lock().unwrap() {
+                    return Err("the halted task is still ending".into());
+                }
+                resume_safety.resume("control-api")
+            })),
+            pending: Some(Arc::new(move || w2.lock().unwrap().clone())),
+        };
+        let mut api = ControlApi::start_full(
+            log, safety.clone(), Arc::new(|_, _| Ok(())), None, None, None, 0, Some(dir.join("token")), controls,
+        )
+        .unwrap();
+        let (port, token) = (api.port(), api.token().to_string());
+
+        let (_, body) = http(port, "GET /state HTTP/1.1", Some(&token), "");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["pending"]["id"], json!(4));
+
+        let (status, _) = http(port, "POST /confirm HTTP/1.1", Some(&token), r#"{"yes":true,"id":5}"#);
+        assert_eq!(status, 409, "an answer for another action");
+        let (status, _) = http(port, "POST /confirm HTTP/1.1", Some(&token), r#"{"id":4}"#);
+        assert_eq!(status, 400, "no yes/no given");
+        let (status, body) = http(port, "POST /confirm HTTP/1.1", Some(&token), r#"{"yes":true,"id":4}"#);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(*answers.lock().unwrap(), vec![true]);
+        let (status, _) = http(port, "POST /confirm HTTP/1.1", Some(&token), r#"{"yes":true}"#);
+        assert_eq!(status, 409, "nothing waiting any more");
+        let (_, body) = http(port, "GET /state HTTP/1.1", Some(&token), "");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(parsed["pending"].is_null(), "{parsed}");
+
+        safety.halt("test").unwrap();
+        let (status, _) = http(port, "POST /resume HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 409, "refused while the task is ending");
+        assert!(safety.is_halted());
+        *busy.lock().unwrap() = false;
+        let (status, body) = http(port, "POST /resume HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 200, "{body}");
+        assert!(!safety.is_halted());
 
         api.stop();
         let _ = std::fs::remove_dir_all(&dir);

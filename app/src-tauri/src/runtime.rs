@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use lh_act::actions::{ActionRunner, Mode};
+use lh_act::actions::{ActionRunner, Mode, Surface};
 use lh_act::input::{InputBackend, SendInputBackend};
 use lh_act::safety::Safety;
 use lh_act::tools::{ShellLauncher, Tools};
@@ -535,6 +535,17 @@ impl Runtime {
                 .map_err(|e| format!("the panic key does not work, staying halted: {e}"))?;
         }
         self.safety.resume(source)
+    }
+
+    /// RUNTIME ONLY: open the overlay (driving indicator, the action waiting
+    /// for a yes). Never called from tests: it opens a window.
+    pub fn start_overlay(&self) -> Result<(), String> {
+        let surface = lh_act::overlay::OverlaySurface::start(self.log.clone())?;
+        self.runner.set_surface(surface.clone());
+        // A halt takes the indicator down at once, not when the halted task
+        // has finished ending.
+        self.safety.add_hook(Arc::new(move |_| surface.driving(false)));
+        Ok(())
     }
 
     fn install_ptt_hook(&self) -> Result<(), String> {

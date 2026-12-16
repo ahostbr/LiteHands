@@ -1,17 +1,20 @@
 //! Actions (T3.3) + the ONE Auto/Confirm toggle (T3.5).
 //!
 //! Every action logs its `act` line BEFORE touching the backend, checks the
-//! [`Safety`](crate::safety::Safety) halt flag, and — in Confirm mode — draws
-//! the action on the overlay, logs `act/confirm_wait`, and blocks until a
-//! "yes" arrives (voice or chat) or a halt drops it.
+//! [`Safety`](crate::safety::Safety) halt flag, and — in Confirm mode — shows
+//! the action on the [`Surface`] (the overlay), logs `act/confirm_wait`, and
+//! blocks until an answer arrives or a halt drops it.
+//!
+//! An answer only counts while an action is waiting for it: a "yes" said
+//! before anything is pending is refused, never saved for the next action.
 
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::Duration,
 };
 
 use lh_log::{Log, Stage, events};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     input::{Button, InputBackend, InputEvent, MouseEvent},
@@ -25,14 +28,55 @@ pub enum Mode {
     Confirm,
 }
 
+/// An action waiting for a yes in Confirm mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingAction {
+    /// Counts up per runner, so an answer can name the action it is for.
+    pub id: u64,
+    /// click | type | scroll | key | run_command | open_app | open_url | write_file
+    pub kind: String,
+    /// One line for people: what happens on yes.
+    pub summary: String,
+    /// Where it lands on the virtual desktop, when it has a place.
+    pub at: Option<(i32, i32)>,
+}
+
+impl PendingAction {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "summary": self.summary,
+            "at": self.at.map(|(x, y)| json!({ "x": x, "y": y })),
+        })
+    }
+}
+
+/// Where the user sees what LiteHands is doing: the overlay in the app, a
+/// recorder in tests.
+pub trait Surface: Send + Sync {
+    /// The driving indicator: on while a task may send input.
+    fn driving(&self, on: bool);
+    /// The action waiting for a yes, or `None` once it is answered or dropped.
+    fn pending(&self, action: Option<&PendingAction>);
+}
+
+#[derive(Default)]
+struct ConfirmSlot {
+    pending: Option<PendingAction>,
+    answer: Option<bool>,
+    last_id: u64,
+}
+
 pub struct ActionRunner {
     backend: Arc<dyn InputBackend>,
     safety: Arc<Safety>,
     log: Arc<Log>,
     task_id: Option<String>,
     mode: Mutex<Mode>,
-    confirm_tx: mpsc::SyncSender<bool>,
-    confirm_rx: Mutex<mpsc::Receiver<bool>>,
+    slot: Mutex<ConfirmSlot>,
+    answered: Condvar,
+    surface: RwLock<Option<Arc<dyn Surface>>>,
 }
 
 impl ActionRunner {
@@ -43,16 +87,33 @@ impl ActionRunner {
         task_id: Option<String>,
         mode: Mode,
     ) -> Arc<Self> {
-        let (tx, rx) = mpsc::sync_channel::<bool>(1);
         Arc::new(Self {
             backend,
             safety,
             log,
             task_id,
             mode: Mutex::new(mode),
-            confirm_tx: tx,
-            confirm_rx: Mutex::new(rx),
+            slot: Mutex::new(ConfirmSlot::default()),
+            answered: Condvar::new(),
+            surface: RwLock::new(None),
         })
+    }
+
+    pub fn set_surface(&self, surface: Arc<dyn Surface>) {
+        *self.surface.write().unwrap() = Some(surface);
+    }
+
+    /// Turn the driving indicator on or off (the agent loop does, per task).
+    pub fn set_driving(&self, on: bool) {
+        if let Some(s) = self.surface.read().unwrap().as_ref() {
+            s.driving(on);
+        }
+    }
+
+    fn show_pending(&self, action: Option<&PendingAction>) {
+        if let Some(s) = self.surface.read().unwrap().as_ref() {
+            s.pending(action);
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -63,22 +124,39 @@ impl ActionRunner {
         *self.mode.lock().unwrap() = mode;
     }
 
-    /// The "yes" side of Confirm: voice (WS4) or Enter in chat (WS5) calls
-    /// this; a queued Confirm action proceeds.
-    pub fn confirm(&self) {
-        let _ = self.confirm_tx.try_send(true);
+    /// Answer the action that is waiting. `id`, when given, must be the
+    /// waiting action's, so a late answer cannot land on the next one.
+    /// Refused when nothing is waiting or it was already answered.
+    pub fn answer(&self, id: Option<u64>, yes: bool) -> Result<PendingAction, String> {
+        let mut slot = self.slot.lock().unwrap();
+        let Some(pending) = slot.pending.clone() else {
+            return Err("nothing is waiting for a yes".to_string());
+        };
+        if id.is_some_and(|id| id != pending.id) {
+            return Err(format!("action {} is waiting, not {}", pending.id, id.unwrap_or_default()));
+        }
+        if slot.answer.is_some() {
+            return Err(format!("action {} was already answered", pending.id));
+        }
+        slot.answer = Some(yes);
+        self.answered.notify_all();
+        Ok(pending)
     }
 
-    /// The "wait" side, public for the agent loop (T5.1): tools that are not
-    /// input actions (run_command, open_app, open_url, write_file) gate on
-    /// Confirm through this — log confirm_wait, block until yes or halt.
-    pub fn wait_for_confirm(&self) -> Result<(), String> {
-        if self.mode() == Mode::Confirm {
-            self.confirm_wait()
-        } else {
-            self.safety.check()?;
-            Ok(())
-        }
+    /// Yes to whatever is waiting; false when nothing is.
+    pub fn confirm(&self) -> bool {
+        self.answer(None, true).is_ok()
+    }
+
+    /// The action waiting for a yes, if any.
+    pub fn pending(&self) -> Option<PendingAction> {
+        self.slot.lock().unwrap().pending.clone()
+    }
+
+    /// The gate for tools that are not input actions (run_command, open_app,
+    /// open_url, write_file): in Confirm mode, wait for a yes.
+    pub fn wait_for_confirm(&self, kind: &str, summary: &str) -> Result<(), String> {
+        self.approve(kind, summary.to_string(), None)
     }
 
     fn log_act(&self, event: &str, data: serde_json::Value) -> Result<(), String> {
@@ -89,19 +167,46 @@ impl ActionRunner {
         result.map_err(|e| format!("log {event}: {e}"))
     }
 
-    /// Confirm gate: log confirm_wait, then block until confirm or halt.
-    fn confirm_wait(&self) -> Result<(), String> {
-        self.log_act(events::CONFIRM_WAIT, json!({}))?;
-        loop {
-            self.safety.check()?;
-            let rx = self.confirm_rx.lock().unwrap();
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(true) => return Ok(()),
-                Ok(false) => return Err("confirm declined".to_string()),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("confirm channel closed".to_string()),
-            }
+    /// Confirm gate: publish the action, log confirm_wait, show it, then
+    /// block until it is answered or a halt drops it.
+    fn confirm_wait(&self, kind: &str, summary: String, at: Option<(i32, i32)>) -> Result<(), String> {
+        let action = {
+            let mut slot = self.slot.lock().unwrap();
+            slot.last_id += 1;
+            let action = PendingAction { id: slot.last_id, kind: kind.to_string(), summary, at };
+            slot.pending = Some(action.clone());
+            slot.answer = None;
+            action
+        };
+        let result = self.wait_answer(&action);
+        {
+            let mut slot = self.slot.lock().unwrap();
+            slot.pending = None;
+            slot.answer = None;
         }
+        self.show_pending(None);
+        result
+    }
+
+    fn wait_answer(&self, action: &PendingAction) -> Result<(), String> {
+        // Inside the gate: an act line is never written after a halt line.
+        self.safety.act(|| self.log_act(events::CONFIRM_WAIT, action.to_json()))?;
+        self.show_pending(Some(action));
+        let mut slot = self.slot.lock().unwrap();
+        let yes = loop {
+            if let Some(yes) = slot.answer {
+                break yes;
+            }
+            self.safety.check()?;
+            slot = self.answered.wait_timeout(slot, Duration::from_millis(50)).unwrap().0;
+        };
+        drop(slot);
+        let data = json!({ "id": action.id, "answer": if yes { "yes" } else { "no" } });
+        let _ = match &self.task_id {
+            Some(task_id) => self.log.emit_task(task_id, Stage::Task, "confirm_answer", data),
+            None => self.log.emit(Stage::Task, "confirm_answer", data),
+        };
+        if yes { Ok(()) } else { Err(format!("declined: {}", action.summary)) }
     }
 
     fn inject(&self, ev: InputEvent) -> Result<(), String> {
@@ -109,8 +214,12 @@ impl ActionRunner {
     }
 
     /// Confirm mode waits for a yes; Auto passes straight through.
-    fn approve(&self) -> Result<(), String> {
-        if self.mode() == Mode::Confirm { self.confirm_wait() } else { Ok(()) }
+    fn approve(&self, kind: &str, summary: String, at: Option<(i32, i32)>) -> Result<(), String> {
+        if self.mode() == Mode::Confirm {
+            self.confirm_wait(kind, summary, at)
+        } else {
+            self.safety.check()
+        }
     }
 
     pub fn point(&self, x: i32, y: i32) -> Result<(), String> {
@@ -123,7 +232,7 @@ impl ActionRunner {
     }
 
     pub fn click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
-        self.approve()?;
+        self.approve("click", format!("{button:?} click at {x}, {y}"), Some((x, y)))?;
         self.safety.act(|| {
             self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}") }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))?;
@@ -133,7 +242,7 @@ impl ActionRunner {
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
-        self.approve()?;
+        self.approve("type", format!("type {text:?}"), None)?;
         self.safety.act(|| self.log_act(events::TYPE, json!({ "text": text })))?;
         // One gate per character: a halt stops the rest of a long text.
         for c in text.chars() {
@@ -143,7 +252,7 @@ impl ActionRunner {
     }
 
     pub fn scroll(&self, amount: i32) -> Result<(), String> {
-        self.approve()?;
+        self.approve("scroll", format!("scroll {amount}"), None)?;
         self.safety.act(|| {
             self.log_act(events::SCROLL, json!({ "amount": amount }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Scroll { amount }))
@@ -152,7 +261,8 @@ impl ActionRunner {
 
     /// Key chord: pressed together in order, released in reverse.
     pub fn chord(&self, vks: &[u16]) -> Result<(), String> {
-        self.approve()?;
+        let names: Vec<String> = vks.iter().map(|vk| format!("0x{vk:02X}")).collect();
+        self.approve("key", format!("press keys {}", names.join("+")), None)?;
         self.safety.act(|| {
             self.log_act(events::KEY, json!({ "vks": vks }))?;
             let pressed: Result<(), String> =
@@ -206,13 +316,103 @@ mod tests {
         let runner2 = runner.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
-            runner2.confirm();
+            assert!(runner2.confirm(), "the click is waiting by now");
         });
         runner.click(10, 20, Button::Left).unwrap();
         assert_eq!(backend.names(), vec!["mouse_move", "mouse_down", "mouse_up"]);
+        assert!(runner.pending().is_none(), "the slot is empty again");
         let text = std::fs::read_to_string(log.path()).unwrap();
         assert!(text.contains("confirm_wait"), "confirm_wait logged");
+        assert!(text.contains("\"answer\":\"yes\""), "the answer is logged: {text}");
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-confirm"));
+    }
+
+    /// Answer `yes` once something is waiting; returns what it answered.
+    fn answer_when_pending(runner: &Arc<ActionRunner>, yes: bool) -> PendingAction {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(p) = runner.pending() {
+                return runner.answer(Some(p.id), yes).unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing became pending");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The old 1-slot channel kept a "yes" said while nothing waited and
+    /// spent it on the next action. Now that yes is refused.
+    #[test]
+    fn a_yes_with_nothing_waiting_approves_nothing() {
+        let (runner, backend, _log) = runner("early-yes", Mode::Confirm);
+        assert!(!runner.confirm(), "nothing is waiting");
+        assert!(runner.answer(None, true).unwrap_err().contains("nothing is waiting"));
+        let runner2 = runner.clone();
+        let click = std::thread::spawn(move || runner2.click(3, 4, Button::Left));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(backend.recorded().is_empty(), "the early yes did not approve the click");
+        let answered = answer_when_pending(&runner, true);
+        assert_eq!((answered.kind.as_str(), answered.at), ("click", Some((3, 4))));
+        click.join().unwrap().unwrap();
+        assert_eq!(backend.names(), vec!["mouse_move", "mouse_down", "mouse_up"]);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-early-yes"));
+    }
+
+    #[test]
+    fn a_no_drops_the_action_and_a_stale_id_is_refused() {
+        let (runner, backend, _log) = runner("decline", Mode::Confirm);
+        let runner2 = runner.clone();
+        let typing = std::thread::spawn(move || runner2.type_text("secret"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pending = loop {
+            if let Some(p) = runner.pending() {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing became pending");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(runner.answer(Some(pending.id + 1), true).is_err(), "an answer for another action");
+        runner.answer(Some(pending.id), false).unwrap();
+        assert!(runner.answer(Some(pending.id), true).is_err(), "answered once only");
+        let err = typing.join().unwrap().unwrap_err();
+        assert!(err.contains("declined"), "{err}");
+        assert!(backend.recorded().is_empty(), "nothing typed");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-decline"));
+    }
+
+    #[derive(Default)]
+    struct RecordingSurface {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl Surface for RecordingSurface {
+        fn driving(&self, on: bool) {
+            self.seen.lock().unwrap().push(format!("driving {on}"));
+        }
+        fn pending(&self, action: Option<&PendingAction>) {
+            let line = match action {
+                Some(a) => format!("pending {}", a.summary),
+                None => "pending none".to_string(),
+            };
+            self.seen.lock().unwrap().push(line);
+        }
+    }
+
+    #[test]
+    fn the_surface_shows_the_waiting_action_and_clears_it() {
+        let (runner, _backend, _log) = runner("surface", Mode::Confirm);
+        let surface = Arc::new(RecordingSurface::default());
+        runner.set_surface(surface.clone());
+        runner.set_driving(true);
+        let runner2 = runner.clone();
+        let click = std::thread::spawn(move || runner2.click(7, 8, Button::Left));
+        answer_when_pending(&runner, true);
+        click.join().unwrap().unwrap();
+        runner.set_driving(false);
+        assert_eq!(
+            *surface.seen.lock().unwrap(),
+            vec!["driving true", "pending Left click at 7, 8", "pending none", "driving false"]
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-surface"));
     }
 
     #[test]

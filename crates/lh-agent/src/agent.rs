@@ -116,7 +116,10 @@ impl AgentLoop {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err("one task at a time (D10): a task is already running".to_string());
         }
+        // The driving indicator is on exactly while a task may send input.
+        self.runner.set_driving(true);
         let result = self.run_task_inner(input);
+        self.runner.set_driving(false);
         self.busy.store(false, Ordering::SeqCst);
         result
     }

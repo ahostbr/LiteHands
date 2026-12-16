@@ -9,7 +9,7 @@ use tauri::Manager;
 use litehands_app_lib::runtime::{AppSettings, Runtime};
 
 use lh_act::safety::Safety;
-use lh_agent::control::{ControlApi, ModeSetter, TaskHandler};
+use lh_agent::control::{ControlApi, Controls, ModeSetter, TaskHandler};
 use lh_log::Log;
 
 /// Startup arguments (all optional).
@@ -69,6 +69,9 @@ fn litesuite_bridge_open() -> bool {
 }
 
 fn main() {
+    // Before any window or monitor query, so every coordinate LiteHands
+    // reads, draws and clicks is in physical pixels.
+    let _ = lh_perceive::capture::set_dpi_awareness();
     let args = parse_args(std::env::args().skip(1));
 
     // -- logging (harness contract env honored by lh-log) -----------------
@@ -91,6 +94,12 @@ fn main() {
     if let Err(e) = rt.arm_panic_key() {
         eprintln!("LiteHands is halted: Shift+Esc could not be armed: {e}");
     }
+    // In every mode: the overlay stays hidden until a task drives, and a
+    // harness run drives the real desktop too.
+    if let Err(e) = rt.start_overlay() {
+        eprintln!("LiteHands overlay unavailable (no driving indicator): {e}");
+        let _ = log.emit(lh_log::Stage::Task, "overlay_unavailable", serde_json::json!({ "error": e }));
+    }
 
     // -- control API (T5.4) -------------------------------------------------
     let rt_task = rt.clone();
@@ -102,6 +111,14 @@ fn main() {
     let mode_setter: ModeSetter = Arc::new(move |body| rt_mode.apply_mode(body));
     let frames = rt.frames.clone();
     let port = args.port.unwrap_or(default_port);
+    let (rt_confirm, rt_resume, rt_pending) = (rt.clone(), rt.clone(), rt.clone());
+    let controls = Controls {
+        confirm: Some(Arc::new(move |id, yes| {
+            rt_confirm.runner.answer(id, yes).map(|p| p.to_json())
+        })),
+        resume: Some(Arc::new(move || rt_resume.resume("control-api"))),
+        pending: Some(Arc::new(move || rt_pending.runner.pending().map(|p| p.to_json()))),
+    };
     let api = ControlApi::start_full(
         log.clone(),
         safety.clone(),
@@ -111,6 +128,7 @@ fn main() {
         Some(frames),
         port,
         args.token_file.clone(),
+        controls,
     )
     .expect("control api");
     let _ = log.emit(

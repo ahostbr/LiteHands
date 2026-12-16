@@ -177,7 +177,7 @@ fn execute_inner(
             .map(str::to_string)
             .ok_or_else(|| format!("error: {key} is missing or not a string"))
     };
-    let gate = || runner.wait_for_confirm();
+    let gate = |kind: &str, summary: String| runner.wait_for_confirm(kind, &summary);
 
     match call.name.as_str() {
         "point" => {
@@ -199,7 +199,7 @@ fn execute_inner(
         }
         "run_command" => {
             let command = text("command")?;
-            gate()?;
+            gate("run_command", format!("run {command}"))?;
             let cwd = args
                 .get("cwd")
                 .and_then(|v| v.as_str())
@@ -229,12 +229,12 @@ fn execute_inner(
         }
         "open_app" => {
             let name = text("name")?;
-            gate()?;
+            gate("open_app", format!("open {name}"))?;
             tools.open_app(&name).map(|_| "ok".to_string())
         }
         "open_url" => {
             let url = text("url")?;
-            gate()?;
+            gate("open_url", format!("open {url}"))?;
             tools.open_url(&url).map(|_| "ok".to_string())
         }
         "read_file" => {
@@ -243,7 +243,7 @@ fn execute_inner(
         }
         "write_file" => {
             let (path, content) = (text("path")?, text("content")?);
-            gate()?;
+            gate("write_file", format!("write {path}"))?;
             tools
                 .write_file(Path::new(&path), &content)
                 .map(|_| "ok".to_string())

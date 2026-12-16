@@ -254,8 +254,11 @@ fn confirm_mode_blocks_until_confirmed() {
     // drop the action).
     let runner = h.runner.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        runner.confirm();
+        // A yes only counts while the click is waiting for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !runner.confirm() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     });
     let outcome = h.loop_.run_task(h.input("click it")).unwrap();
     assert_eq!(outcome, TaskOutcome::Completed { text: "clicked".into() });
@@ -368,6 +371,36 @@ fn halt_does_not_wait_for_a_silent_model() {
     let waited = ended.saturating_duration_since(halted_at.join().unwrap());
     assert!(waited < Duration::from_millis(500), "the task outlived the halt by {waited:?}");
     assert_eq!(primary.cancelled.lock().unwrap().len(), 1, "the backend was told");
+    h.cleanup();
+}
+
+#[derive(Default)]
+struct IndicatorLog(Mutex<Vec<bool>>);
+
+impl lh_act::actions::Surface for IndicatorLog {
+    fn driving(&self, on: bool) {
+        self.0.lock().unwrap().push(on);
+    }
+    fn pending(&self, _action: Option<&lh_act::actions::PendingAction>) {}
+}
+
+/// T3.2: the indicator is on while a task runs and off at its end, failed
+/// tasks included.
+#[test]
+fn the_driving_indicator_is_on_only_while_a_task_runs() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![Event::TextDelta { text: "ok".into() }, turn_end(StopReason::EndTurn)],
+            vec![Event::Error { message: "boom".into() }],
+        ],
+    );
+    let h = harness("indicator", primary, Mode::Auto);
+    let indicator = Arc::new(IndicatorLog::default());
+    h.runner.set_surface(indicator.clone());
+    h.loop_.run_task(h.input("one")).unwrap();
+    h.loop_.run_task(h.input("two")).unwrap();
+    assert_eq!(*indicator.0.lock().unwrap(), vec![true, false, true, false]);
     h.cleanup();
 }
 
