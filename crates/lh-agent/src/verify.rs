@@ -56,10 +56,13 @@ const NEAR_CLICK: i32 = 40;
 const NEAR_SCROLL: i32 = 160;
 /// Typed text appears to the right of the caret.
 const NEAR_CARET: i32 = 48;
-/// First look after an action, then the rest of the settle time when nothing
-/// had changed yet (together the loop's 400 ms SETTLE).
-const FIRST_LOOK: Duration = Duration::from_millis(120);
-const SECOND_LOOK: Duration = Duration::from_millis(280);
+/// After an action, look every LOOK_EVERY until something changed, for at
+/// most LOOK_FOR after the action (the loop's 400 ms SETTLE, which then
+/// counts as already waited). Two fixed looks at 120 + 280 ms cost a p50
+/// of 489-490 ms per no-change sample and ~150 ms per change (2026-12-17,
+/// `--probe change`, commit 011595c).
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+const LOOK_FOR: Duration = Duration::from_millis(400);
 /// Actions in a row with no visible effect that end the task.
 pub const NO_EFFECT_LIMIT: u32 = 3;
 
@@ -94,6 +97,9 @@ pub struct Verifier {
     /// When the last checked action ran: the loop's settle before new
     /// screenshots counts from it.
     last_check: Option<Instant>,
+    /// The last check's own time, and the part of it the loop did not
+    /// already wait (its settle): (total_ms, added_ms).
+    last_cost: Option<(u64, u64)>,
 }
 
 impl Verifier {
@@ -109,7 +115,13 @@ impl Verifier {
             last_no_effect: None,
             no_effect_streak: 0,
             last_check: None,
+            last_cost: None,
         }
+    }
+
+    /// (total_ms, added_ms) of the last check: see `last_cost`.
+    pub fn last_cost(&self) -> Option<(u64, u64)> {
+        self.last_cost
     }
 
     /// How long ago the last checked action ran, when `name` (the round's
@@ -219,7 +231,8 @@ impl Verifier {
         let acted_at = started.elapsed().as_millis() as u64;
         let mut looks = 0;
         let mut change = change::Change::default();
-        for wait in [FIRST_LOOK, SECOND_LOOK] {
+        while looks == 0 || acted.elapsed() < LOOK_FOR {
+            let wait = LOOK_EVERY.min(LOOK_FOR.saturating_sub(acted.elapsed()));
             if !self.pause(wait) {
                 return result;
             }
@@ -238,6 +251,12 @@ impl Verifier {
         }
         let verdict = change.verdict();
         self.last_check = Some(acted);
+        // The looks overlap the settle the loop waits after an action anyway
+        // (it now counts from `acted`); what the check adds on top is its
+        // "before" capture and any look past LOOK_FOR.
+        let total_ms = started.elapsed().as_millis() as u64;
+        let added_ms = acted_at + acted.elapsed().saturating_sub(LOOK_FOR).as_millis() as u64;
+        self.last_cost = Some((total_ms, added_ms));
         self.emit(
             Stage::Perceive,
             "change_check",
@@ -246,7 +265,7 @@ impl Verifier {
                 "near_px": change.near_px, "elsewhere_px": change.elsewhere_px, "largest_px": change.largest_px,
                 "thin_px": change.thin_px, "volatile_px": change.volatile_px, "raw_px": change.raw_px,
                 "masked": mask.is_some(), "looks": looks,
-                "pre_ms": pre_ms, "act_ms": acted_at - pre_ms, "total_ms": started.elapsed().as_millis() as u64,
+                "pre_ms": pre_ms, "act_ms": acted_at - pre_ms, "total_ms": total_ms, "added_ms": added_ms,
             }),
         );
         let note = match verdict {

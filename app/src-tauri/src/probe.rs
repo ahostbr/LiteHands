@@ -43,6 +43,9 @@ pub struct Sample {
     pub prior_change: bool,
     /// The check's own time, before + after (ms).
     pub check_ms: u64,
+    /// What the check adds to a round: its "before" capture, the action, and
+    /// any look past the 400 ms the loop waits after an action anyway.
+    pub added_ms: u64,
 }
 
 /// Read the verdict off the tool result `Verifier::around` returned.
@@ -72,6 +75,8 @@ pub fn summarize(samples: &[Sample]) -> Value {
         let detected = real.iter().filter(|s| s.verdict != "none").count();
         let mut ms: Vec<u64> = of.iter().map(|s| s.check_ms).collect();
         ms.sort_unstable();
+        let mut added: Vec<u64> = of.iter().map(|s| s.added_ms).collect();
+        added.sort_unstable();
         let rate = |n: usize, d: usize| if d == 0 { Value::Null } else { json!((n as f64 / d as f64 * 1000.0).round() / 1000.0) };
         out.insert(
             kind.to_string(),
@@ -87,6 +92,8 @@ pub fn summarize(samples: &[Sample]) -> Value {
                 "detection_rate": rate(detected, real.len()),
                 "check_ms_p50": ms.get(ms.len() / 2),
                 "check_ms_max": ms.last(),
+                "added_ms_p50": added.get(added.len() / 2),
+                "added_ms_max": added.last(),
             }),
         );
     }
@@ -208,7 +215,8 @@ pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: b
             let changes = read_changes(&events);
             let prior_change = changes.iter().any(|&t| t > t_seen - 40 && t <= t_pre);
             let real_change = changes.iter().any(|&t| t > t_pre && t <= t_end);
-            samples.push(Sample { kind, verdict: verdict_of(&out).to_string(), real_change, prior_change, check_ms });
+            let added_ms = v.last_cost().map(|c| c.1).unwrap_or(check_ms);
+            samples.push(Sample { kind, verdict: verdict_of(&out).to_string(), real_change, prior_change, check_ms, added_ms });
             n += 1;
         }
         let summary = summarize(&samples);
@@ -230,7 +238,7 @@ pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: b
                 "thin_px": lh_perceive::change::THIN_PX, "any_px": lh_perceive::change::ANY_PX,
             },
             "summary": summary,
-            "samples": samples.iter().map(|s| json!({ "kind": s.kind, "verdict": s.verdict, "real_change": s.real_change, "prior_change": s.prior_change, "check_ms": s.check_ms })).collect::<Vec<_>>(),
+            "samples": samples.iter().map(|s| json!({ "kind": s.kind, "verdict": s.verdict, "real_change": s.real_change, "prior_change": s.prior_change, "check_ms": s.check_ms, "added_ms": s.added_ms })).collect::<Vec<_>>(),
             "elapsed_ms": started.elapsed().as_millis() as u64,
         });
         let dir = root.join("harness").join("receipts");
@@ -272,7 +280,7 @@ mod tests {
     use super::*;
 
     fn s(kind: &'static str, verdict: &str, real: bool, ms: u64) -> Sample {
-        Sample { kind, verdict: verdict.into(), real_change: real, prior_change: false, check_ms: ms }
+        Sample { kind, verdict: verdict.into(), real_change: real, prior_change: false, check_ms: ms, added_ms: ms / 10 }
     }
 
     #[test]
@@ -299,6 +307,7 @@ mod tests {
         assert_eq!(v["key"]["false_change_rate"], 0.5);
         assert_eq!(v["key"]["detection_rate"], 0.5);
         assert_eq!(v["key"]["check_ms_p50"], 400);
+        assert_eq!(v["key"]["added_ms_p50"], 40);
         assert_eq!(v["click"]["false_stale"], 1);
         assert_eq!(v["click"]["false_change"], 0, "the prior-change sample is left out");
         assert_eq!(v["click"]["left_out_prior_change"], 1);
