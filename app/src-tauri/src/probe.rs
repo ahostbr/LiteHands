@@ -448,6 +448,100 @@ pub fn run_stream_probe(root: &Path, seconds: u64, log: &Arc<Log>) -> Result<Pat
     result
 }
 
+// ---------------------------------------------------------------------------
+// --probe video (a real clip to the running model server)
+// ---------------------------------------------------------------------------
+
+/// RUNTIME ONLY: stream the rightmost monitor for `seconds` with the change
+/// fixture in its corner (a clock ticking, words added every 5 s), encode
+/// that clip as a task's turn would, and ask the running Basalt (as a
+/// client: it is never started, stopped or loaded here) what happens in it.
+/// The clip goes as a `video_url` part alone, no picture, so the answer can
+/// only come from the video. Every clip is deleted. Sends no input.
+pub fn run_video_probe(root: &Path, seconds: u64, base_url: &str, log: &Arc<Log>) -> Result<PathBuf, String> {
+    use lh_agent::agent::{ModelChoice, ask_once};
+    use lh_agent::backend::{BackendSettings, build_backend};
+    use lh_perceive::stream::Recorder;
+    use lh_perceive::video::{FfmpegEncoder, SegmentSpec, TURN_MAX_FRAMES};
+    let started = Instant::now();
+    let layout = lh_perceive::capture::enumerate()?;
+    let fm = *layout.monitors().iter().max_by_key(|m| m.left + m.width as i32).ok_or("no monitor")?;
+    let (x, y) = (fm.left + fm.width as i32 - 480, fm.top + fm.height as i32 - 300);
+    let fixture = root.join("harness").join("fixtures").join("change-window.ps1");
+    let tmp = std::env::temp_dir().join(format!("lh-video-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let events = tmp.join("fixture.log");
+    let fixture_err = tmp.join("fixture.err");
+    let args: Vec<String> = vec![
+        "-Log".into(), events.display().to_string(),
+        "-X".into(), x.to_string(), "-Y".into(), y.to_string(),
+        "-Seconds".into(), (seconds + 20).to_string(), "-Clock".into(), "1".into(),
+    ];
+    let mut child = spawn_fixture(&fixture, &args, &fixture_err)?;
+    let result = (|| -> Result<PathBuf, String> {
+        wait_for_window("LiteHands change fixture", Duration::from_secs(20)).map_err(|e| {
+            format!("{e}; fixture said: {}", std::fs::read_to_string(&fixture_err).unwrap_or_default().trim())
+        })?;
+        std::thread::sleep(Duration::from_millis(1500)); // first paint
+        let fps = SegmentSpec::default_spec().fps;
+        let rec = Recorder::start(&[fm], fps);
+        for (id, r) in rec.ready(Duration::from_secs(3)) {
+            r.map_err(|e| format!("monitor {id} does not stream: {e}"))?;
+        }
+        let t_start = Instant::now();
+        let ms_start = lh_log::unix_now_millis();
+        std::thread::sleep(Duration::from_secs(seconds));
+        let ms_end = lh_log::unix_now_millis();
+        let ffmpeg = lh_perceive::ffmpeg::find_encoder()?;
+        let out = tmp.join(format!("m{}.mp4", fm.id));
+        let clip = rec.clip(fm.id, t_start, TURN_MAX_FRAMES as usize, &FfmpegEncoder { binary: ffmpeg.clone() }, &out)?;
+        drop(rec);
+        let words_added = read_changes(&events).iter().filter(|&&t| t > ms_start && t <= ms_end).count();
+        let question = "This video shows one computer monitor. Near its bottom-right corner there is a small dark \
+                        window. What text is in that window, and what changes in it from the start of the video \
+                        to the end? Answer in at most four sentences.";
+        let mut parts = vec![litetui_backends::request::ContentPart::Text { text: question.to_string() }];
+        parts.extend(lh_agent::motion::clip_parts(&clip)?);
+        let backend = build_backend(&BackendSettings { base_url: Some(base_url.to_string()), ..BackendSettings::default() })?;
+        let _ = log.emit(Stage::Model, "probe_start", json!({ "probe": "video", "clip_frames": clip.frames, "clip_bytes": clip.bytes }));
+        let asked = ask_once(&backend, &ModelChoice::Served { base_url: base_url.to_string() }, parts, Some("none"), Some(400));
+        let _ = std::fs::remove_file(&out);
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let receipt = json!({
+            "probe": "video",
+            "ts": lh_log::ts_now(),
+            "app": exe,
+            "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else if exe.to_lowercase().contains("\\debug\\") { "debug" } else { "unknown" },
+            "server": base_url,
+            "monitor": { "id": fm.id, "width": fm.width, "height": fm.height },
+            "fixture_window_at": [x, y],
+            "clip": { "seconds": clip.seconds, "frames": clip.frames, "distinct": clip.distinct, "fps": clip.fps,
+                      "bytes": clip.bytes, "encode_ms": clip.encode_ms, "encoder": lh_perceive::video::H264_ENCODER },
+            "ground_truth": { "clock_ticks_per_second": 1, "words_added_during_clip": words_added },
+            "question": question,
+            "reasoning_effort": "none",
+            "model": asked.as_ref().ok().map(|a| a.model.clone()),
+            "answer": asked.as_ref().ok().map(|a| a.text.clone()),
+            "error": asked.as_ref().err(),
+            "answer_ms": asked.as_ref().ok().map(|a| a.ms),
+            "first_token_ms": asked.as_ref().ok().and_then(|a| a.first_token_ms),
+            "prompt_tokens": asked.as_ref().ok().and_then(|a| a.prompt_tokens),
+            "completion_tokens": asked.as_ref().ok().and_then(|a| a.completion_tokens),
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        let dir = root.join("harness").join("receipts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}-probe-video.json", lh_log::ts_now().replace(':', "-")));
+        std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let _ = log.emit(Stage::Model, "probe_end", json!({ "probe": "video", "receipt": path.display().to_string() }));
+        Ok(path)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
 fn wait_for_window(title: &str, within: Duration) -> Result<isize, String> {
     let until = Instant::now() + within;
     while Instant::now() < until {

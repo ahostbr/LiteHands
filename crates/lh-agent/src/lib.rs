@@ -16,5 +16,6 @@ pub mod backend;
 pub mod controls;
 pub mod control;
 pub mod memory;
+pub mod motion;
 pub mod toolset;
 pub mod verify;

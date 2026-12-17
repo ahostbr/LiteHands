@@ -27,7 +27,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -44,6 +44,7 @@ use serde_json::json;
 
 use crate::toolset::{self, Screen};
 use crate::controls::{self, Listed};
+use crate::motion::{self, Motion};
 use crate::verify::{Probe, Verifier};
 
 /// One monitor's screenshot as the model is sent it.
@@ -157,6 +158,9 @@ type SentShot = (usize, usize, u32, u64, Option<Arc<Gray>>);
 #[derive(Default)]
 struct SentScreens {
     at: Vec<SentShot>,
+    /// Where the clips sent with the last pictures sit (message, part,
+    /// monitor): only the newest turn's clips stay in the history.
+    videos: Vec<(usize, usize, u32)>,
 }
 
 /// The picture is the one already sent: by luminance when both have it, so a
@@ -173,6 +177,26 @@ impl SentScreens {
     /// The parts for `shots`, to go in the message that will sit at
     /// `message` in `messages`. Unchanged monitors become one line of text.
     fn parts(&mut self, messages: &mut [Message], message: usize, first_part: usize, shots: &[Shot]) -> Vec<ContentPart> {
+        self.parts_with(messages, message, first_part, shots, &mut |_| Vec::new())
+    }
+
+    /// As [`SentScreens::parts`], with `clip(shot)`'s parts (a monitor's
+    /// clip since the last look) before the picture of each monitor that
+    /// changed. Clips sent earlier become a note: the model saw them, and
+    /// the server need not read them again every turn.
+    fn parts_with(
+        &mut self,
+        messages: &mut [Message],
+        message: usize,
+        first_part: usize,
+        shots: &[Shot],
+        clip: &mut dyn FnMut(&Shot) -> Vec<ContentPart>,
+    ) -> Vec<ContentPart> {
+        for (mi, pi, m) in self.videos.drain(..) {
+            if let Some(part) = messages.get_mut(mi).and_then(|msg| msg.content.get_mut(pi)) {
+                *part = ContentPart::Text { text: format!("[earlier video of monitor {m} removed]") };
+            }
+        }
         let mut parts = Vec::new();
         for shot in shots {
             let hash = fnv1a(&shot.jpeg);
@@ -191,6 +215,12 @@ impl SentScreens {
             self.at.retain(|s| s.2 != id);
             let [describe, image] = shot_parts(shot);
             parts.push(describe);
+            for p in clip(shot) {
+                if matches!(p, ContentPart::VideoUrl { .. }) {
+                    self.videos.push((message, first_part + parts.len(), id));
+                }
+                parts.push(p);
+            }
             self.at.push((message, first_part + parts.len(), id, hash, shot.gray.clone()));
             parts.push(image);
         }
@@ -206,9 +236,18 @@ When a numbered controls list comes with the screenshots, click a listed control
 Act through tools: point, click, double_click, drag, scroll, type, key, draw, \
 run_command, open_app, open_url, read_file, write_file. Work in small steps; after \
 your tools run you are sent new screenshots, so check them before the next step. \
+With a monitor that changed you may also get a short video of what happened on it since your \
+last look: use it to see what your actions did; point only in the screenshot that follows it. \
 A [screen check] line after an action says whether the screen changed where you acted; \
 an action refused because the screen changed means: look at the new screenshot first. \
 Never invent coordinates you have not seen. End the task by answering in plain text.";
+
+/// Where a task's pictures come from, and whether its turns carry video
+/// (`Err` says why not).
+struct Media {
+    streaming: bool,
+    video: Result<(), String>,
+}
 
 pub struct AgentLoop {
     primary: Arc<dyn Backend>,
@@ -225,6 +264,10 @@ pub struct AgentLoop {
     /// The live desktop for the screen checks around each input action
     /// (`verify`). Without it the checks are off (tests that do not test them).
     probe: Option<Arc<dyn Probe>>,
+    /// The active stream (D5): while a task runs its pictures come from it,
+    /// and each turn gets a clip of every monitor that changed. Without it
+    /// every picture is a screenshot.
+    motion: Option<Arc<dyn Motion>>,
     /// Where each backend's requests go when that is off this machine, for
     /// the `cloud/call` lines: (primary, escalation).
     cloud: (Option<String>, Option<String>),
@@ -261,8 +304,16 @@ impl AgentLoop {
             busy: Arc::new(AtomicBool::new(false)),
             screens: None,
             probe: None,
+            motion: None,
             cloud: (None, None),
         })
+    }
+
+    /// Stream every monitor while a task runs, and send each turn a clip of
+    /// what changed since the model's last look (D5, Sentinel bf7f3250).
+    pub fn with_motion(mut self, motion: Arc<dyn Motion>) -> Self {
+        self.motion = Some(motion);
+        self
     }
 
     /// Check the screen around every input action (ideas #2 and #3): refuse
@@ -301,7 +352,11 @@ impl AgentLoop {
         }
         // The driving indicator is on exactly while a task may send input.
         self.runner.set_driving(true);
+        let task_id = input.task_id.clone();
         let result = self.run_task_inner(input);
+        if let Some(m) = &self.motion {
+            m.end(&task_id);
+        }
         self.runner.set_driving(false);
         self.busy.store(false, Ordering::SeqCst);
         result
@@ -339,20 +394,45 @@ impl AgentLoop {
         let system = input.system.as_deref().unwrap_or(DEFAULT_SYSTEM);
         let mut messages = vec![Message::system(system)];
         let mut sent = SentScreens::default();
-        let mut parts = sent.parts(&mut messages, 1, 0, &input.shots);
+        // While the task runs, every picture comes from the stream, the
+        // first one too: on a monitor whose colour pipeline differs between
+        // duplication and BitBlt (measured on this box, 828b748) a mix
+        // would read as change everywhere.
+        let media = self.begin_media(task_id);
+        let first_shots = match (media.streaming, &self.motion) {
+            (true, Some(m)) => match m.shots() {
+                Ok(s) if !s.is_empty() => s,
+                Ok(_) => input.shots.clone(),
+                Err(e) => {
+                    let _ = self.log.emit_task(task_id, Stage::Perceive, "capture_error", json!({ "error": e, "for": "first_look" }));
+                    input.shots.clone()
+                }
+            },
+            _ => input.shots.clone(),
+        };
+        let mut last_look = Instant::now();
+        let mut parts = sent.parts(&mut messages, 1, 0, &first_shots);
+        let _ = self.log.emit_task(
+            task_id,
+            Stage::Perceive,
+            "turn_media",
+            json!({ "turn": 0, "mode": "image", "source": if media.streaming { "stream" } else { "screenshot" },
+                    "monitors": first_shots.len(), "note": "first look: no motion yet",
+                    "video_off": media.video.as_ref().err() }),
+        );
         // Idea #1: the foreground window's controls, numbered for click.
         let listed: RefCell<Vec<Listed>> = RefCell::new(Vec::new());
-        if let Some((part, l)) = self.controls_part(task_id, &input.shots) {
+        if let Some((part, l)) = self.controls_part(task_id, &first_shots) {
             parts.push(part);
             *listed.borrow_mut() = l;
         }
         parts.push(ContentPart::Text { text: input.transcript.clone() });
         messages.push(Message::user_parts(parts));
-        let mut screens: Vec<Screen> = input.shots.iter().map(Shot::screen).collect();
+        let mut screens: Vec<Screen> = first_shots.iter().map(Shot::screen).collect();
         let verifier = RefCell::new(
             self.probe
                 .as_ref()
-                .map(|p| Verifier::new(p.clone(), self.log.clone(), self.safety.clone(), task_id, &input.shots)),
+                .map(|p| Verifier::new(p.clone(), self.log.clone(), self.safety.clone(), task_id, &first_shots)),
         );
 
         let specs: Vec<ToolSpec> = toolset::tool_specs();
@@ -370,12 +450,7 @@ impl AgentLoop {
                 return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Failed { reason }));
             }
 
-            // T5.2 hard-step switch: ON + escalation configured → the
-            // escalation backend runs the task's turns.
-            let (backend, cloud) = match (&self.escalation, self.hard_step_claude) {
-                (Some(escalation), true) => (escalation, &self.cloud.1),
-                _ => (&self.primary, &self.cloud.0),
-            };
+            let (backend, cloud) = self.turn_backend();
             let _ = self.log.emit_task(
                 task_id,
                 Stage::Model,
@@ -524,13 +599,44 @@ impl AgentLoop {
                     } else {
                         Duration::ZERO
                     };
-                    if let Some(fresh) = self.fresh_screens(task_id, settle) {
+                    if let Some(fresh) = self.fresh_screens(task_id, settle, media.streaming) {
                         if !fresh.is_empty() {
+                            let look_from = std::mem::replace(&mut last_look, Instant::now());
                             let mut parts = vec![ContentPart::Text {
                                 text: "The screens after your last tools:".to_string(),
                             }];
                             let at = messages.len();
-                            let shots = sent.parts(&mut messages, at, 1, &fresh);
+                            let mut clips: Vec<serde_json::Value> = Vec::new();
+                            let mut clip_of = |shot: &Shot| -> Vec<ContentPart> {
+                                let (Ok(()), Some(m)) = (&media.video, &self.motion) else { return Vec::new() };
+                                // The clip goes inline; its file is deleted once read.
+                                match m.clip(task_id, &shot.monitor, look_from).and_then(|c| {
+                                    let parts = motion::clip_parts(&c);
+                                    let _ = std::fs::remove_file(&c.path);
+                                    parts.map(|p| (c, p))
+                                }) {
+                                    Ok((c, p)) => {
+                                        clips.push(json!({ "monitor": c.monitor, "seconds": c.seconds, "frames": c.frames,
+                                                           "distinct": c.distinct, "bytes": c.bytes, "encode_ms": c.encode_ms }));
+                                        p.into()
+                                    }
+                                    Err(e) => {
+                                        clips.push(json!({ "monitor": shot.monitor.id, "error": e }));
+                                        Vec::new()
+                                    }
+                                }
+                            };
+                            let shots = sent.parts_with(&mut messages, at, 1, &fresh, &mut clip_of);
+                            let videos = clips.iter().filter(|c| c.get("error").is_none()).count();
+                            let _ = self.log.emit_task(
+                                task_id,
+                                Stage::Perceive,
+                                "turn_media",
+                                json!({ "turn": rounds, "mode": if videos > 0 { "video" } else { "image" },
+                                        "source": if media.streaming { "stream" } else { "screenshot" },
+                                        "monitors": fresh.len(), "clips": clips,
+                                        "video_off": media.video.as_ref().err() }),
+                            );
                             parts.extend(shots);
                             match self.controls_part(task_id, &fresh) {
                                 Some((part, l)) => {
@@ -615,10 +721,46 @@ impl AgentLoop {
             }
         }
     }
-    /// New screenshots after a round, once the screen has settled for
-    /// `settle`. `None` when there is no capture or a halt came first.
-    fn fresh_screens(&self, task_id: &str, settle: Duration) -> Option<Vec<Shot>> {
-        let screens = self.screens.as_ref()?;
+    /// The backend this task's turns go to. T5.2 hard-step switch: ON with
+    /// an escalation backend configured → that backend runs them.
+    fn turn_backend(&self) -> (&Arc<dyn Backend>, &Option<String>) {
+        match (&self.escalation, self.hard_step_claude) {
+            (Some(escalation), true) => (escalation, &self.cloud.1),
+            _ => (&self.primary, &self.cloud.0),
+        }
+    }
+
+    /// Start the task's stream and decide whether its turns carry video.
+    fn begin_media(&self, task_id: &str) -> Media {
+        let Some(m) = &self.motion else {
+            return Media { streaming: false, video: Err("no stream on this desktop".into()) };
+        };
+        let streaming = match m.begin(task_id) {
+            Ok(()) => true,
+            Err(e) => {
+                let _ = self.log.emit_task(task_id, Stage::Perceive, "stream_off", json!({ "reason": e }));
+                false
+            }
+        };
+        let (backend, _) = self.turn_backend();
+        let video = if !streaming {
+            Err("no stream: the task works from screenshots".into())
+        } else if !backend.capabilities().video {
+            Err(format!("the {} backend does not take video (Caps.video is false)", backend.name()))
+        } else {
+            m.clips_ready()
+        };
+        let _ = match &video {
+            Ok(()) => self.log.emit_task(task_id, Stage::Perceive, "video_on", json!({ "backend": backend.name() })),
+            Err(reason) => self.log.emit_task(task_id, Stage::Perceive, "video_off", json!({ "reason": reason })),
+        };
+        Media { streaming, video }
+    }
+
+    /// New pictures after a round, once the screen has settled for
+    /// `settle`: the stream's latest frames while the task streams, else
+    /// screenshots. `None` when there is no capture or a halt came first.
+    fn fresh_screens(&self, task_id: &str, settle: Duration, streaming: bool) -> Option<Vec<Shot>> {
         let deadline = std::time::Instant::now() + settle;
         while std::time::Instant::now() < deadline {
             if self.safety.is_halted() {
@@ -626,6 +768,15 @@ impl AgentLoop {
             }
             std::thread::sleep(HALT_POLL);
         }
+        if let (true, Some(m)) = (streaming, &self.motion) {
+            match m.shots() {
+                Ok(shots) => return Some(shots),
+                Err(e) => {
+                    let _ = self.log.emit_task(task_id, Stage::Perceive, "capture_error", json!({ "error": e, "source": "stream" }));
+                }
+            }
+        }
+        let screens = self.screens.as_ref()?;
         match screens() {
             Ok(shots) => Some(shots),
             Err(e) => {
@@ -711,6 +862,78 @@ fn shot_parts(shot: &Shot) -> [ContentPart; 2] {
             },
         },
     ]
+}
+
+/// The answer to one question with no tools and no loop, for probes:
+/// the same backend and request path a task's turns take.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub model: String,
+    pub text: String,
+    /// From the request going out to the last token.
+    pub ms: u64,
+    /// From the request going out to the first token of the answer or of
+    /// its reasoning.
+    pub first_token_ms: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
+/// Ask `backend` one question made of `parts`. Blocking.
+pub fn ask_once(
+    backend: &Arc<dyn Backend>,
+    model: &ModelChoice,
+    parts: Vec<ContentPart>,
+    reasoning_effort: Option<&str>,
+    max_tokens: Option<u32>,
+) -> Result<Answer, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .enable_io()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    rt.block_on(async {
+        let model = match model {
+            ModelChoice::Named(m) => m.clone(),
+            ModelChoice::Served { base_url } => served_model(base_url).await?,
+        };
+        let req = ChatRequest {
+            turn_id: Some(TurnId::next()),
+            model: model.clone(),
+            messages: vec![Message::user_parts(parts)],
+            reasoning_effort: reasoning_effort.map(str::to_string),
+            max_tokens,
+            ..Default::default()
+        };
+        let began = Instant::now();
+        let mut stream = backend.stream_chat(req);
+        let (mut text, mut first, mut usage) = (String::new(), None, None);
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Event::TextDelta { text: t } => {
+                    first.get_or_insert(began.elapsed().as_millis() as u64);
+                    text.push_str(&t);
+                }
+                Event::ReasoningDelta { .. } => {
+                    first.get_or_insert(began.elapsed().as_millis() as u64);
+                }
+                Event::Error { message } => return Err(message),
+                Event::TurnEnd { usage: u, .. } => {
+                    usage = u;
+                    break;
+                }
+                Event::ToolCall(_) => {}
+            }
+        }
+        Ok(Answer {
+            model,
+            text,
+            ms: began.elapsed().as_millis() as u64,
+            first_token_ms: first,
+            prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+            completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
+        })
+    })
 }
 
 /// The id of the model a one-model server has loaded: the first entry of

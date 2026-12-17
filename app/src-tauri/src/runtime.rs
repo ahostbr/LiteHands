@@ -240,6 +240,88 @@ impl Probe for DesktopProbe {
     }
 }
 
+/// Clip frames a second (lh_perceive::video: 2-4).
+pub const STREAM_FPS: u32 = 3;
+/// Longest wait for every monitor's first streamed frame at task start
+/// (measured 249 ms for 3 monitors, 2026-12-17).
+pub const STREAM_READY: Duration = Duration::from_secs(2);
+
+/// RUNTIME ONLY: the active stream for the agent loop (lh_agent::motion):
+/// DXGI duplication of every monitor while a task runs, clips encoded by the
+/// bundled LGPL ffmpeg into a per-task folder under %TEMP% that is deleted
+/// when the task ends.
+pub struct DesktopMotion {
+    pub stream: StreamSlot,
+    pub log: Arc<Log>,
+}
+
+impl DesktopMotion {
+    fn dir(task_id: &str) -> PathBuf {
+        std::env::temp_dir().join("litehands-clips").join(task_id)
+    }
+}
+
+impl lh_agent::motion::Motion for DesktopMotion {
+    fn begin(&self, task_id: &str) -> Result<(), String> {
+        let layout = lh_perceive::capture::enumerate()?;
+        let started = std::time::Instant::now();
+        let rec = Arc::new(lh_perceive::stream::Recorder::start(layout.monitors(), STREAM_FPS));
+        let ready = rec.ready(STREAM_READY);
+        let failed: Vec<String> =
+            ready.iter().filter_map(|(id, r)| r.as_ref().err().map(|e| format!("monitor {id}: {e}"))).collect();
+        let _ = self.log.emit_task(
+            task_id,
+            Stage::Perceive,
+            "stream_start",
+            json!({ "monitors": ready.len(), "failed": failed, "ready_ms": started.elapsed().as_millis() as u64, "fps": STREAM_FPS }),
+        );
+        if failed.len() == ready.len() {
+            return Err(failed.join("; "));
+        }
+        *self.stream.lock().unwrap() = Some(rec);
+        Ok(())
+    }
+
+    fn clips_ready(&self) -> Result<(), String> {
+        lh_perceive::ffmpeg::find_encoder().map(|_| ())
+    }
+
+    fn shots(&self) -> Result<Vec<Shot>, String> {
+        let rec = self.stream.lock().unwrap().clone().ok_or("no stream")?;
+        rec.monitors()
+            .iter()
+            .map(|m| match rec.latest(m.id) {
+                Some(s) => Ok(Shot { monitor: *m, w: s.w, h: s.h, jpeg: s.jpeg()?, gray: Some(s.gray.clone()) }),
+                // A monitor that does not stream is a screenshot all task.
+                None => shot_of(m),
+            })
+            .collect()
+    }
+
+    fn clip(&self, task_id: &str, monitor: &lh_perceive::monitors::Monitor, since: std::time::Instant) -> Result<lh_perceive::stream::Clip, String> {
+        let rec = self.stream.lock().unwrap().clone().ok_or("no stream")?;
+        let dir = Self::dir(task_id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("clip folder {}: {e}", dir.display()))?;
+        let out = dir.join(format!("m{}-{}.mp4", monitor.id, uuid::Uuid::now_v7()));
+        let encoder = lh_perceive::video::FfmpegEncoder { binary: lh_perceive::ffmpeg::find_encoder()? };
+        rec.clip(monitor.id, since, lh_perceive::video::TURN_MAX_FRAMES as usize, &encoder, &out)
+    }
+
+    fn end(&self, task_id: &str) {
+        let rec = self.stream.lock().unwrap().take();
+        if let Some(rec) = rec {
+            let stats: Vec<Value> = rec
+                .stats()
+                .iter()
+                .map(|s| json!({ "monitor": s.monitor, "updates": s.updates, "rects": s.rects, "reopened": s.reopened, "error": s.error }))
+                .collect();
+            drop(rec); // stops and joins the monitor threads
+            let _ = self.log.emit_task(task_id, Stage::Perceive, "stream_end", json!({ "monitors": stats }));
+        }
+        let _ = std::fs::remove_dir_all(Self::dir(task_id));
+    }
+}
+
 /// Idea #1: how much of the foreground window's UI Automation tree is read
 /// per round at most.
 pub const CONTROLS_MAX_NODES: usize = 600;
@@ -276,6 +358,7 @@ fn build_loop(
     .sharing_busy(busy.clone())
     .with_screens(Arc::new(capture_shots))
     .with_probe(Arc::new(DesktopProbe { stream: stream.clone() }))
+    .with_motion(Arc::new(DesktopMotion { stream: stream.clone(), log: log.clone() }))
     .with_cloud_endpoints(cloud_endpoint(s), escalation_cloud))
 }
 
@@ -309,6 +392,19 @@ impl FrameStore {
             }
         }
         *self.ids.lock().unwrap() = layout.ids();
+    }
+
+    /// While a task streams: the thumbnails are the stream's frames (D5:
+    /// no screenshots while working). A monitor with no streamed frame keeps
+    /// its last one.
+    pub fn refresh_from_stream(&self, rec: &lh_perceive::stream::Recorder) {
+        for m in rec.monitors() {
+            let Some(s) = rec.latest(m.id) else { continue };
+            if let Ok(jpeg) = s.jpeg() {
+                let shot = Shot { monitor: *m, w: s.w, h: s.h, jpeg, gray: Some(s.gray.clone()) };
+                self.frames.lock().unwrap().insert(m.id, shot);
+            }
+        }
     }
 
     /// All frames in monitor order — the task's perception parts.
@@ -825,11 +921,18 @@ impl Runtime {
     pub fn start_capture_loop(&self) {
         let frames = self.frames.clone();
         let log = self.log.clone();
+        let stream = self.stream.clone();
         let _ = std::thread::Builder::new()
             .name("lh-capture".into())
             .spawn(move || {
                 // First tick immediately: the UI should not wait 800 ms.
                 loop {
+                    let streaming = stream.lock().unwrap().clone();
+                    if let Some(rec) = streaming {
+                        frames.refresh_from_stream(&rec);
+                        std::thread::sleep(Duration::from_millis(FRAME_INTERVAL_MS));
+                        continue;
+                    }
                     match lh_perceive::capture::enumerate() {
                         Ok(layout) => frames.refresh_from_layout(&layout),
                         Err(e) => {

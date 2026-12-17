@@ -162,8 +162,9 @@ fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
     let result = match name {
         "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, args.probe_stream, log),
         "stream" => litehands_app_lib::probe::run_stream_probe(&root, args.probe_seconds, log),
+        "video" => litehands_app_lib::probe::run_video_probe(&root, args.probe_seconds, "http://127.0.0.1:8091", log),
         "controls" => litehands_app_lib::probe::run_controls_probe(&root, log),
-        other => Err(format!("unknown probe {other:?} (change, controls, stream)")),
+        other => Err(format!("unknown probe {other:?} (change, controls, stream, video)")),
     };
     match result {
         Ok(path) => {

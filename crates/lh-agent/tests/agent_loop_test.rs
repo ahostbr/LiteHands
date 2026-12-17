@@ -33,6 +33,8 @@ struct ScriptedBackend {
     /// After the scripts run out: false = an empty stream, true = a model
     /// that never sends another token.
     hang_when_done: bool,
+    /// Caps.video.
+    video: bool,
 }
 
 impl ScriptedBackend {
@@ -51,6 +53,18 @@ impl ScriptedBackend {
             received: Arc::new(Mutex::new(Vec::new())),
             cancelled: Arc::new(Mutex::new(Vec::new())),
             hang_when_done,
+            video: true,
+        })
+    }
+
+    fn without_video(name: &'static str, scripts: Vec<Vec<Event>>) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            scripts: Mutex::new(scripts.into()),
+            received: Arc::new(Mutex::new(Vec::new())),
+            cancelled: Arc::new(Mutex::new(Vec::new())),
+            hang_when_done: false,
+            video: false,
         })
     }
 }
@@ -60,7 +74,7 @@ impl Backend for ScriptedBackend {
         self.name
     }
     fn capabilities(&self) -> Caps {
-        Caps { vision: true, video: true, tools: true, max_context: 0 }
+        Caps { vision: true, video: self.video, tools: true, max_context: 0 }
     }
     fn stream_chat(&self, req: ChatRequest) -> litetui_backends::backend::BackendStream {
         self.received.lock().unwrap().push(req);
@@ -921,4 +935,134 @@ impl ToText for litetui_backends::request::ContentPart {
             _ => None,
         }
     }
+}
+// ---------------------------------------------------------------------------
+// The active stream (D5; Sentinel bf7f3250): video while a task runs
+// ---------------------------------------------------------------------------
+
+/// A stream with no desktop: numbered pictures, clips written as fixture
+/// bytes, every call recorded.
+struct FakeMotion {
+    calls: Mutex<Vec<String>>,
+    looks: Mutex<u32>,
+    dir: std::path::PathBuf,
+}
+
+impl FakeMotion {
+    fn new(tag: &str) -> Arc<Self> {
+        let dir = std::env::temp_dir().join(format!("lh-agent-motion-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(Self { calls: Mutex::new(Vec::new()), looks: Mutex::new(0), dir })
+    }
+}
+
+impl lh_agent::motion::Motion for FakeMotion {
+    fn begin(&self, _task_id: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push("begin".into());
+        Ok(())
+    }
+    fn clips_ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn shots(&self) -> Result<Vec<Shot>, String> {
+        let mut n = self.looks.lock().unwrap();
+        *n += 1;
+        let mut s = identity_shot();
+        s.jpeg = format!("STREAM{n}").into_bytes();
+        Ok(vec![s])
+    }
+    fn clip(&self, _task_id: &str, monitor: &Monitor, _since: Instant) -> Result<lh_act::lh_perceive::stream::Clip, String> {
+        self.calls.lock().unwrap().push(format!("clip {}", monitor.id));
+        let path = self.dir.join(format!("m{}.mp4", monitor.id));
+        std::fs::write(&path, b"LHFIXMP4").unwrap();
+        Ok(lh_act::lh_perceive::stream::Clip { monitor: monitor.id, path, fps: 3, frames: 6, distinct: 3, seconds: 2.0, bytes: 8, encode_ms: 1 })
+    }
+    fn end(&self, _task_id: &str) {
+        self.calls.lock().unwrap().push("end".into());
+    }
+}
+
+fn kinds(m: &litetui_backends::request::Message) -> Vec<&'static str> {
+    use litetui_backends::request::ContentPart;
+    m.content
+        .iter()
+        .map(|p| match p {
+            ContentPart::Text { .. } => "text",
+            ContentPart::ImageUrl { .. } => "image",
+            ContentPart::VideoUrl { .. } => "video",
+        })
+        .collect()
+}
+
+#[test]
+fn a_streaming_task_looks_through_the_stream_and_gets_a_clip_before_each_new_picture() {
+    use litetui_backends::request::ContentPart;
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![tool_call(0, "c1", "point", r#"{"monitor": 0, "x": 10, "y": 20}"#), turn_end(StopReason::ToolUse)],
+            vec![tool_call(0, "c2", "point", r#"{"monitor": 0, "x": 30, "y": 20}"#), turn_end(StopReason::ToolUse)],
+            vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let motion = FakeMotion::new("video");
+    let m = motion.clone();
+    let h = harness_with("motion-video", primary, Mode::Auto, |l| l.with_motion(m));
+    assert_eq!(h.loop_.run_task(h.input("point twice")).unwrap(), TaskOutcome::Completed { text: "done".into() });
+
+    let reqs = received.lock().unwrap();
+    // The first look is the stream's picture, not the idle screenshot.
+    let first = &reqs[0].messages[1];
+    let ContentPart::ImageUrl { image_url } = &first.content[1] else { panic!("{:?}", kinds(first)) };
+    assert!(image_url.url.ends_with(&base64_of(b"STREAM1")), "{}", image_url.url);
+    assert!(!kinds(first).contains(&"video"), "no motion before the first look");
+    // After a round: monitor text, the clip's note and video, then the picture.
+    let after = reqs[1].messages.last().unwrap();
+    assert_eq!(kinds(after), vec!["text", "text", "text", "video", "image"], "{:?}", kinds(after));
+    let ContentPart::VideoUrl { video_url } = &after.content[3] else { unreachable!() };
+    assert_eq!(video_url.url, format!("data:video/mp4;base64,{}", base64_of(b"LHFIXMP4")));
+    assert_eq!((video_url.fps, video_url.max_frames), (Some(3), Some(6)));
+    // Next turn: the earlier clip is a note, only the newest clip is a video.
+    let videos: usize = reqs[2].messages.iter().map(|m| kinds(m).iter().filter(|k| **k == "video").count()).sum();
+    assert_eq!(videos, 1, "only the newest clip stays a video");
+    assert!(reqs[2].messages.iter().any(|m| m.content.iter().any(|p| p.to_text().is_some_and(|t| t.contains("earlier video of monitor 0 removed")))));
+
+    assert_eq!(*motion.calls.lock().unwrap(), vec!["begin", "clip 0", "clip 0", "end"]);
+    assert!(!motion.dir.join("m0.mp4").exists(), "a clip's file is deleted once read");
+    let text = h.log_text();
+    assert!(text.contains("\"video_on\""), "{text}");
+    assert!(text.contains("\"turn_media\"") && text.contains("\"mode\":\"video\""), "{text}");
+    let _ = std::fs::remove_dir_all(&motion.dir);
+    h.cleanup();
+}
+
+#[test]
+fn a_backend_without_video_gets_pictures_and_the_reason_is_logged() {
+    let primary = ScriptedBackend::without_video(
+        "novideo",
+        vec![
+            vec![tool_call(0, "c1", "point", r#"{"monitor": 0, "x": 10, "y": 20}"#), turn_end(StopReason::ToolUse)],
+            vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let motion = FakeMotion::new("novideo");
+    let m = motion.clone();
+    let h = harness_with("motion-novideo", primary, Mode::Auto, |l| l.with_motion(m));
+    assert_eq!(h.loop_.run_task(h.input("point")).unwrap(), TaskOutcome::Completed { text: "done".into() });
+    let reqs = received.lock().unwrap();
+    let after = reqs[1].messages.last().unwrap();
+    assert_eq!(kinds(after), vec!["text", "text", "image"], "a picture, no clip");
+    assert_eq!(*motion.calls.lock().unwrap(), vec!["begin", "end"], "no clip is made");
+    let text = h.log_text();
+    assert!(text.contains("\"video_off\"") && text.contains("Caps.video is false"), "{text}");
+    let _ = std::fs::remove_dir_all(&motion.dir);
+    h.cleanup();
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
