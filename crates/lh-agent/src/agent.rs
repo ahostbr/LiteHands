@@ -21,6 +21,7 @@
 //! backend configured, the task's turns route to the escalation backend;
 //! OFF by default means the primary backend runs everything.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
@@ -31,6 +32,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use lh_act::actions::ActionRunner;
+use lh_act::lh_perceive::change::{self, Gray};
 use lh_act::lh_perceive::{layout, monitors::Monitor};
 use lh_act::safety::Safety;
 use lh_act::tools::Tools;
@@ -41,6 +43,7 @@ use litetui_backends::request::{ChatRequest, ContentPart, ImageUrl, Message, Rol
 use serde_json::json;
 
 use crate::toolset::{self, Screen};
+use crate::verify::{Probe, Verifier};
 
 /// One monitor's screenshot as the model is sent it.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +55,10 @@ pub struct Shot {
     /// JPEG bytes (PNG cost 3.4 s a round in the debug build, 0.25 s in
     /// release, measured 2026-12-16; JPEG is smaller to send as well).
     pub jpeg: Vec<u8>,
+    /// The same picture as luminance on the same w x h grid, for the screen
+    /// checks (`verify`) and the "unchanged since last sent" test. None when
+    /// the capture did not make one (tests, examples).
+    pub gray: Option<Arc<Gray>>,
 }
 
 impl Shot {
@@ -139,13 +146,26 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
+/// One screenshot in the history: (message index, part index, monitor id,
+/// image hash, its luminance).
+type SentShot = (usize, usize, u32, u64, Option<Arc<Gray>>);
+
 /// The screenshots in the history: where each sits and what it showed, so a
 /// monitor that did not change is not sent again (its last image stays) and
 /// one that did has its older image replaced by a note.
 #[derive(Default)]
 struct SentScreens {
-    /// (message index, part index, monitor id, image hash)
-    at: Vec<(usize, usize, u32, u64)>,
+    at: Vec<SentShot>,
+}
+
+/// The picture is the one already sent: by luminance when both have it, so a
+/// blinking caret alone does not send a monitor again (idea #2); by the exact
+/// bytes otherwise.
+fn same_picture(sent: &SentShot, shot: &Shot, hash: u64) -> bool {
+    match (&sent.4, &shot.gray) {
+        (Some(before), Some(now)) => !change::compare(before, now, None, None).any(),
+        _ => sent.3 == hash,
+    }
 }
 
 impl SentScreens {
@@ -156,21 +176,21 @@ impl SentScreens {
         for shot in shots {
             let hash = fnv1a(&shot.jpeg);
             let id = shot.monitor.id;
-            if self.at.iter().any(|&(_, _, m, h)| m == id && h == hash) {
+            if self.at.iter().any(|s| s.2 == id && same_picture(s, shot, hash)) {
                 parts.push(ContentPart::Text {
                     text: format!("Monitor {id}: unchanged since your last screenshot of it (still above)."),
                 });
                 continue;
             }
-            for &(mi, pi, m, _) in self.at.iter().filter(|&&(_, _, m, _)| m == id) {
-                if let Some(part) = messages.get_mut(mi).and_then(|msg| msg.content.get_mut(pi)) {
+            for (mi, pi, m, _, _) in self.at.iter().filter(|s| s.2 == id) {
+                if let Some(part) = messages.get_mut(*mi).and_then(|msg| msg.content.get_mut(*pi)) {
                     *part = ContentPart::Text { text: format!("[older screenshot of monitor {m} removed]") };
                 }
             }
-            self.at.retain(|&(_, _, m, _)| m != id);
+            self.at.retain(|s| s.2 != id);
             let [describe, image] = shot_parts(shot);
             parts.push(describe);
-            self.at.push((message, first_part + parts.len(), id, hash));
+            self.at.push((message, first_part + parts.len(), id, hash, shot.gray.clone()));
             parts.push(image);
         }
         parts
@@ -183,6 +203,8 @@ Give every point as {monitor, x, y} in the pixels of that monitor's screenshot. 
 Act through tools: point, click, double_click, drag, scroll, type, key, draw, \
 run_command, open_app, open_url, read_file, write_file. Work in small steps; after \
 your tools run you are sent new screenshots, so check them before the next step. \
+A [screen check] line after an action says whether the screen changed where you acted; \
+an action refused because the screen changed means: look at the new screenshot first. \
 Never invent coordinates you have not seen. End the task by answering in plain text.";
 
 pub struct AgentLoop {
@@ -197,6 +219,9 @@ pub struct AgentLoop {
     runtime: Arc<tokio::runtime::Runtime>,
     busy: Arc<AtomicBool>,
     screens: Option<Screens>,
+    /// The live desktop for the screen checks around each input action
+    /// (`verify`). Without it the checks are off (tests that do not test them).
+    probe: Option<Arc<dyn Probe>>,
     /// Where each backend's requests go when that is off this machine, for
     /// the `cloud/call` lines: (primary, escalation).
     cloud: (Option<String>, Option<String>),
@@ -232,8 +257,17 @@ impl AgentLoop {
             runtime: Arc::new(runtime),
             busy: Arc::new(AtomicBool::new(false)),
             screens: None,
+            probe: None,
             cloud: (None, None),
         })
+    }
+
+    /// Check the screen around every input action (ideas #2 and #3): refuse
+    /// a click whose spot changed since the screenshot, and tell the model
+    /// whether each action changed anything.
+    pub fn with_probe(mut self, probe: Arc<dyn Probe>) -> Self {
+        self.probe = Some(probe);
+        self
     }
 
     /// Use one busy flag across loops: when settings swap the loop, a task
@@ -306,6 +340,11 @@ impl AgentLoop {
         parts.push(ContentPart::Text { text: input.transcript.clone() });
         messages.push(Message::user_parts(parts));
         let mut screens: Vec<Screen> = input.shots.iter().map(Shot::screen).collect();
+        let verifier = RefCell::new(
+            self.probe
+                .as_ref()
+                .map(|p| Verifier::new(p.clone(), self.log.clone(), self.safety.clone(), task_id, &input.shots)),
+        );
 
         let specs: Vec<ToolSpec> = toolset::tool_specs();
         let mut rounds = 0usize;
@@ -313,6 +352,9 @@ impl AgentLoop {
         loop {
             if self.safety.is_halted() {
                 return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
+            }
+            if let Some(v) = verifier.borrow_mut().as_mut() {
+                v.new_turn();
             }
             if rounds >= MAX_ROUNDS {
                 let reason = format!("stopped after {MAX_ROUNDS} rounds of tools without an answer");
@@ -369,7 +411,7 @@ impl AgentLoop {
                         name: name.clone(),
                         arguments: args.clone(),
                     };
-                    let result = self.execute(task_id, &screens, &call);
+                    let result = self.execute(task_id, &screens, &call, &verifier);
                     early.push((call, result));
                 }
             };
@@ -453,13 +495,26 @@ impl AgentLoop {
                                 if self.safety.is_halted() {
                                     return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
                                 }
-                                self.execute(task_id, &screens, call)
+                                self.execute(task_id, &screens, call, &verifier)
                             }
                         };
                         messages.push(Message::tool_result(&call.id, result));
                     }
                     rounds += 1;
-                    let settle = tool_calls.iter().any(changes_screen);
+                    if let Some(reason) = verifier.borrow().as_ref().and_then(Verifier::stop_reason) {
+                        return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Failed { reason }));
+                    }
+                    // The screen checks already watched the screen after the
+                    // last action: only the rest of the settle time is left.
+                    let settle = if tool_calls.iter().any(changes_screen) {
+                        let since = tool_calls
+                            .last()
+                            .and_then(|c| verifier.borrow().as_ref().and_then(|v| v.since_checked(&c.name)))
+                            .unwrap_or(Duration::ZERO);
+                        SETTLE.saturating_sub(since)
+                    } else {
+                        Duration::ZERO
+                    };
                     if let Some(fresh) = self.fresh_screens(task_id, settle) {
                         if !fresh.is_empty() {
                             let mut parts = vec![ContentPart::Text {
@@ -470,6 +525,9 @@ impl AgentLoop {
                             parts.extend(shots);
                             messages.push(Message::user_parts(parts));
                             screens = fresh.iter().map(Shot::screen).collect();
+                            if let Some(v) = verifier.borrow_mut().as_mut() {
+                                v.seen(&fresh);
+                            }
                         }
                     }
                 }
@@ -484,19 +542,30 @@ impl AgentLoop {
         }
     }
 
-    /// Run one tool call and log it.
-    fn execute(&self, task_id: &str, screens: &[Screen], call: &ToolCall) -> String {
-        let result = toolset::execute_tool(&self.runner, &self.tools, screens, call);
+    /// Run one tool call (inside the screen checks when there is a probe)
+    /// and log it.
+    fn execute(&self, task_id: &str, screens: &[Screen], call: &ToolCall, verifier: &RefCell<Option<Verifier>>) -> String {
+        let run = || toolset::execute_tool(&self.runner, &self.tools, screens, call);
+        let result = match verifier.borrow_mut().as_mut() {
+            Some(v) => {
+                let result = v.around(call, run);
+                if changes_screen(call) {
+                    v.acted();
+                }
+                result
+            }
+            None => run(),
+        };
         let failed = result.starts_with("error:");
         let _ = self.log.emit_task(task_id, Stage::Model, "tool_call", json!({ "name": call.name, "failed": failed }));
         result
     }
 
-    /// New screenshots after a round, once the screen has settled (when
-    /// `settle`). `None` when there is no capture or a halt came first.
-    fn fresh_screens(&self, task_id: &str, settle: bool) -> Option<Vec<Shot>> {
+    /// New screenshots after a round, once the screen has settled for
+    /// `settle`. `None` when there is no capture or a halt came first.
+    fn fresh_screens(&self, task_id: &str, settle: Duration) -> Option<Vec<Shot>> {
         let screens = self.screens.as_ref()?;
-        let deadline = std::time::Instant::now() + if settle { SETTLE } else { Duration::ZERO };
+        let deadline = std::time::Instant::now() + settle;
         while std::time::Instant::now() < deadline {
             if self.safety.is_halted() {
                 return None;
@@ -618,7 +687,28 @@ mod tests {
 
     fn shot(id: u32, w: u32, h: u32) -> Shot {
         let monitor = Monitor { id, left: 0, top: 0, width: w * 2, height: h * 2, primary: id == 0, scale: 1.0 };
-        Shot { monitor, w, h, jpeg: vec![0xFF, 0xD8, id as u8] }
+        Shot { monitor, w, h, jpeg: vec![0xFF, 0xD8, id as u8], gray: None }
+    }
+
+    /// Idea #2: a blinking caret alone does not send a monitor again; a word
+    /// typed next to it does.
+    #[test]
+    fn a_caret_blink_is_not_a_new_picture_but_typed_text_is() {
+        let gray = |marks: &[(usize, usize)]| {
+            let mut g = Gray { w: 40, h: 20, px: vec![250; 800] };
+            for &(x, y) in marks {
+                g.px[y * 40 + x] = 0;
+            }
+            Some(Arc::new(g))
+        };
+        let caret: Vec<(usize, usize)> = (4..16).map(|y| (10, y)).collect();
+        let mut word = caret.clone();
+        word.extend((12..20).flat_map(|x| (6..14).map(move |y| (x, y))));
+        let at = |g: Option<Arc<Gray>>| -> SentShot { (1, 1, 0, 1, g) };
+        let fresh = |g: Option<Arc<Gray>>, bytes: u8| Shot { gray: g, jpeg: vec![bytes], ..shot(0, 40, 20) };
+        assert!(same_picture(&at(gray(&[])), &fresh(gray(&caret), 2), fnv1a(&[2])), "caret only");
+        assert!(!same_picture(&at(gray(&[])), &fresh(gray(&word), 3), fnv1a(&[3])), "typed text");
+        assert!(!same_picture(&at(None), &fresh(None, 4), fnv1a(&[4])), "no luminance: by bytes");
     }
 
     fn images(messages: &[Message]) -> usize {

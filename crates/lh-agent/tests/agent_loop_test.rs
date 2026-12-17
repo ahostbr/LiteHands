@@ -110,7 +110,7 @@ impl InputBackend for HaltAfterClick {
 /// A 100x100 monitor sent at full size: image pixels are desktop pixels.
 fn identity_shot() -> Shot {
     let monitor = Monitor { id: 0, left: 0, top: 0, width: 100, height: 100, primary: true, scale: 1.0 };
-    Shot { monitor, w: 100, h: 100, jpeg: b"JPG0".to_vec() }
+    Shot { monitor, w: 100, h: 100, jpeg: b"JPG0".to_vec(), gray: None }
 }
 
 fn tool_call(index: usize, id: &str, name: &str, args_json: &str) -> Event {
@@ -465,7 +465,7 @@ fn each_round_brings_fresh_screens_and_points_follow_them() {
         *n += 1;
         let monitor = Monitor { id: 0, left: 0, top: 0, width: 100, height: 100, primary: true, scale: 1.0 };
         // A different picture every round, so every round re-sends it.
-        Ok(vec![Shot { monitor, w: 50, h: 50, jpeg: format!("JPG{n}").into_bytes() }])
+        Ok(vec![Shot { monitor, w: 50, h: 50, jpeg: format!("JPG{n}").into_bytes(), gray: None }])
     });
     let h = harness_with("fresh", primary, Mode::Auto, |l| l.with_screens(screens));
     let outcome = h.loop_.run_task(h.input("point twice")).unwrap();
@@ -758,6 +758,93 @@ fn hard_step_switch_routes_to_the_escalation_backend() {
     assert!(primary.received.lock().unwrap().is_empty(), "primary untouched");
     assert_eq!(escalation.received.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Ideas #2 and #3: the screen checks inside the loop
+// ---------------------------------------------------------------------------
+
+/// A desktop whose pixels never change, or one where a menu has opened over
+/// the middle since the screenshot.
+struct StillDesktop {
+    menu_open: bool,
+}
+
+impl lh_agent::verify::Probe for StillDesktop {
+    fn gray(&self, _m: &Monitor, w: u32, h: u32) -> Result<lh_act::lh_perceive::change::Gray, String> {
+        let mut px = vec![200u8; (w * h) as usize];
+        if self.menu_open {
+            for y in 30..70 {
+                for x in 30..70 {
+                    px[(y * w + x) as usize] = 20;
+                }
+            }
+        }
+        Ok(lh_act::lh_perceive::change::Gray { w, h, px })
+    }
+    fn caret(&self) -> Option<lh_agent::verify::Area> {
+        None
+    }
+    fn foreground(&self) -> Option<lh_agent::verify::Area> {
+        Some(lh_agent::verify::Area { left: 0, top: 0, right: 100, bottom: 100 })
+    }
+}
+
+fn seen_shot() -> Shot {
+    let gray = lh_act::lh_perceive::change::Gray { w: 100, h: 100, px: vec![200; 10_000] };
+    Shot { gray: Some(Arc::new(gray)), ..identity_shot() }
+}
+
+fn tool_text(req: &ChatRequest, id: &str) -> String {
+    req.messages
+        .iter()
+        .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(id))
+        .and_then(|m| m.content[0].to_text())
+        .unwrap_or_default()
+}
+
+#[test]
+fn three_clicks_that_change_nothing_end_the_task() {
+    let click = |id: &str, x: i32| vec![tool_call(0, id, "click", &format!(r#"{{"monitor": 0, "x": {x}, "y": 50}}"#)), turn_end(StopReason::ToolUse)];
+    let primary = ScriptedBackend::new("primary", vec![click("c1", 20), click("c2", 50), click("c3", 80), vec![turn_end(StopReason::EndTurn)]]);
+    let received = primary.received.clone();
+    let h = harness_with("no-effect", primary, Mode::Auto, |l| l.with_probe(Arc::new(StillDesktop { menu_open: false })));
+    let input = TaskInput { shots: vec![seen_shot()], ..h.input("click around") };
+    let outcome = h.loop_.run_task(input).unwrap();
+    assert_eq!(outcome, TaskOutcome::Failed { reason: "stopped: 3 actions in a row had no visible effect".into() });
+    let reqs = received.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "no fourth turn");
+    let first = tool_text(&reqs[1], "c1");
+    assert!(first.starts_with("ok\n") && first.contains("no visible change"), "{first}");
+    assert_eq!(moves(&h.input_backend).len(), 3, "the three clicks did run");
+    let log = h.log_text();
+    assert_eq!(log.matches("\"change_check\"").count(), 3, "{log}");
+    h.cleanup();
+}
+
+#[test]
+fn a_click_on_a_spot_that_changed_is_refused() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![
+                tool_call(0, "c1", "click", r#"{"monitor": 0, "x": 50, "y": 50}"#),
+                tool_call(1, "c2", "type", r#"{"text": "hello"}"#),
+                turn_end(StopReason::ToolUse),
+            ],
+            vec![Event::TextDelta { text: "looked again".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let h = harness_with("stale", primary, Mode::Auto, |l| l.with_probe(Arc::new(StillDesktop { menu_open: true })));
+    let input = TaskInput { shots: vec![seen_shot()], ..h.input("click the middle") };
+    assert_eq!(h.loop_.run_task(input).unwrap(), TaskOutcome::Completed { text: "looked again".into() });
+    assert!(h.input_backend.recorded().is_empty(), "neither the click nor the typing reached the desktop");
+    let reqs = received.lock().unwrap();
+    assert!(tool_text(&reqs[1], "c1").contains("changed since the screenshot you saw"));
+    assert!(tool_text(&reqs[1], "c2").contains("refused because the screen changed"));
+    assert!(h.log_text().contains("\"stale_target\""));
+    h.cleanup();
 }
 
 // ---------------------------------------------------------------------------

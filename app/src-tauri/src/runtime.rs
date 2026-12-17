@@ -26,6 +26,7 @@ use lh_act::tools::{ShellLauncher, Tools};
 use lh_agent::agent::{AgentLoop, ModelChoice, Shot, TaskInput, TaskOutcome};
 use lh_agent::backend::{BackendKind, BackendSettings, build_backend, build_backend_raw};
 use lh_agent::control::{FrameProvider, ModeSnapshot};
+use lh_agent::verify::{Area, Probe};
 use lh_log::{Log, Stage};
 use lh_perceive::monitors::Layout;
 use lh_voice::capture::AudioCapture;
@@ -179,15 +180,37 @@ fn cloud_endpoint(s: &AppSettings) -> Option<String> {
 /// side 1280 (`lh_perceive::idle`), with the monitor it shows.
 pub fn capture_shots() -> Result<Vec<Shot>, String> {
     let layout = lh_perceive::capture::enumerate()?;
-    layout
-        .monitors()
-        .iter()
-        .map(|m| {
-            let rgba = lh_perceive::capture::capture_monitor(m)?;
-            let (w, h, jpeg) = lh_perceive::idle::downscale_jpeg(m, &rgba)?;
-            Ok(Shot { monitor: *m, w, h, jpeg })
-        })
-        .collect()
+    layout.monitors().iter().map(shot_of).collect()
+}
+
+/// RUNTIME ONLY: one monitor as the model is sent it, with its luminance on
+/// the same grid for the screen checks.
+fn shot_of(m: &lh_perceive::monitors::Monitor) -> Result<Shot, String> {
+    let rgba = lh_perceive::capture::capture_monitor(m)?;
+    let (w, h, jpeg) = lh_perceive::idle::downscale_jpeg(m, &rgba)?;
+    let gray = lh_perceive::change::Gray::downsample(&rgba, m.width, m.height, w, h)?;
+    Ok(Shot { monitor: *m, w, h, jpeg, gray: Some(Arc::new(gray)) })
+}
+
+/// RUNTIME ONLY: the live desktop for the screen checks around each input
+/// action (lh_agent::verify): BitBlt for the pixels, GetGUIThreadInfo for
+/// the caret, the foreground window's rectangle.
+pub struct DesktopProbe;
+
+impl Probe for DesktopProbe {
+    fn gray(&self, monitor: &lh_perceive::monitors::Monitor, w: u32, h: u32) -> Result<lh_perceive::change::Gray, String> {
+        lh_perceive::capture::gray_of(monitor, w, h)
+    }
+    fn caret(&self) -> Option<Area> {
+        lh_perceive::focus::caret().map(area)
+    }
+    fn foreground(&self) -> Option<Area> {
+        lh_perceive::focus::foreground().map(area)
+    }
+}
+
+fn area(r: lh_perceive::focus::ScreenRect) -> Area {
+    Area { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
 /// Every loop is built here, so each gets the shared busy flag, the fresh
@@ -215,6 +238,7 @@ fn build_loop(
     )?
     .sharing_busy(busy.clone())
     .with_screens(Arc::new(capture_shots))
+    .with_probe(Arc::new(DesktopProbe))
     .with_cloud_endpoints(cloud_endpoint(s), escalation_cloud))
 }
 
@@ -243,10 +267,7 @@ impl FrameStore {
     /// previous frame (monitor_lost is logged by the capture loop's caller).
     pub fn refresh_from_layout(&self, layout: &Layout) {
         for m in layout.monitors() {
-            let shot = lh_perceive::capture::capture_monitor(m)
-                .and_then(|rgba| lh_perceive::idle::downscale_jpeg(m, &rgba))
-                .map(|(w, h, jpeg)| Shot { monitor: *m, w, h, jpeg });
-            if let Ok(shot) = shot {
+            if let Ok(shot) = shot_of(m) {
                 self.frames.lock().unwrap().insert(m.id, shot);
             }
         }
@@ -911,7 +932,7 @@ mod tests {
 
     fn fake_shot(id: u32, png: &[u8]) -> Shot {
         let monitor = lh_perceive::monitors::Monitor { id, left: 0, top: 0, width: 1920, height: 1080, primary: false, scale: 1.0 };
-        Shot { monitor, w: 1280, h: 720, jpeg: png.to_vec() }
+        Shot { monitor, w: 1280, h: 720, jpeg: png.to_vec(), gray: None }
     }
 
     #[test]

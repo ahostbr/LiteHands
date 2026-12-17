@@ -20,6 +20,7 @@
 // (WS2-5 emit through lh-log; one version of the schema, one dependency).
 pub use lh_log;
 
+pub mod change;
 pub mod ffmpeg;
 pub mod idle;
 pub mod layout;
@@ -28,3 +29,5 @@ pub mod video;
 
 #[cfg(windows)]
 pub mod capture;
+#[cfg(windows)]
+pub mod focus;

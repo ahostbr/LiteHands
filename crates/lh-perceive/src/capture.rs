@@ -147,6 +147,14 @@ pub fn capture_monitor(monitor: &crate::monitors::Monitor) -> Result<Vec<u8>, St
     }
 }
 
+/// `monitor` now, as luminance on a `w`x`h` grid: the grid of a screenshot of
+/// it that size, so the change checks compare like with like. No resize
+/// filter and no JPEG: one BitBlt and one averaging pass.
+pub fn gray_of(monitor: &crate::monitors::Monitor, w: u32, h: u32) -> Result<crate::change::Gray, String> {
+    let rgba = capture_monitor(monitor)?;
+    crate::change::Gray::downsample(&rgba, monitor.width, monitor.height, w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

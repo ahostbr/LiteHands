@@ -5,4 +5,5 @@
 //! `main.rs` is the thin Tauri shell: window, tray, `--hosted`/`--headless`
 //! startup, and the control API wiring.
 
+pub mod probe;
 pub mod runtime;

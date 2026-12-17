@@ -87,6 +87,48 @@ pub struct TaskReport {
     /// Windows this task opened that the harness closed after it, as
     /// "closed|still open <exe> <hwnd> <title>" (Sentinel a32b9b58).
     pub cleanup: Vec<String>,
+    /// The screen checks around the task's input actions (ideas #2, #3):
+    /// verdict counts, refusals, and the check's own time.
+    pub screen_checks: ScreenChecks,
+}
+
+/// Counts of the app's `perceive/change_check` and refusal lines for a task.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ScreenChecks {
+    pub near: usize,
+    pub elsewhere: usize,
+    pub none: usize,
+    pub stale_refused: usize,
+    pub repeat_refused: usize,
+    pub skipped: usize,
+    /// Median of each check's total time (capture before, action, looks after).
+    pub check_ms_p50: Option<i64>,
+}
+
+/// Read the screen-check lines out of one task's log entries.
+pub fn screen_checks(entries: &[Entry]) -> ScreenChecks {
+    let mut s = ScreenChecks::default();
+    let mut ms = Vec::new();
+    for e in entries {
+        match (e.stage, e.event.as_str()) {
+            (Stage::Perceive, "change_check") => {
+                match e.data.get("verdict").and_then(|v| v.as_str()) {
+                    Some("near") => s.near += 1,
+                    Some("elsewhere") => s.elsewhere += 1,
+                    _ => s.none += 1,
+                }
+                if let Some(t) = e.data.get("total_ms").and_then(|v| v.as_i64()) {
+                    ms.push(t);
+                }
+            }
+            (Stage::Perceive, "stale_target") => s.stale_refused += 1,
+            (Stage::Task, "repeat_refused") => s.repeat_refused += 1,
+            (Stage::Task, "action_skipped") => s.skipped += 1,
+            _ => {}
+        }
+    }
+    s.check_ms_p50 = median(&ms);
+    s
 }
 
 #[derive(Debug)]
@@ -223,6 +265,7 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
                 latency_ms,
                 halt,
                 cleanup,
+                screen_checks: screen_checks(&obs.entries),
             });
         }
     }
@@ -730,6 +773,31 @@ mod tests {
         assert_eq!(late.latency_ms, Some(201));
         assert!(!late.ok, "a late halt fails");
         assert!(!break_report(&Observed::default()).ok, "no halt fails");
+    }
+
+    #[test]
+    fn screen_check_lines_are_counted_per_task() {
+        let line = |stage: Stage, event: &str, data: serde_json::Value| Entry {
+            ts: lh_log::format_ts(1_765_756_700_000),
+            run_id: "r".into(),
+            task_id: Some("t".into()),
+            stage,
+            event: event.into(),
+            data,
+        };
+        let entries = vec![
+            line(Stage::Perceive, "change_check", serde_json::json!({ "verdict": "near", "total_ms": 150 })),
+            line(Stage::Perceive, "change_check", serde_json::json!({ "verdict": "none", "total_ms": 490 })),
+            line(Stage::Perceive, "change_check", serde_json::json!({ "verdict": "elsewhere", "total_ms": 160 })),
+            line(Stage::Perceive, "stale_target", serde_json::json!({})),
+            line(Stage::Task, "repeat_refused", serde_json::json!({})),
+            line(Stage::Task, "action_skipped", serde_json::json!({})),
+            line(Stage::Act, "click", serde_json::json!({})),
+        ];
+        let s = screen_checks(&entries);
+        assert_eq!((s.near, s.elsewhere, s.none), (1, 1, 1));
+        assert_eq!((s.stale_refused, s.repeat_refused, s.skipped), (1, 1, 1));
+        assert_eq!(s.check_ms_p50, Some(160));
     }
 
     #[test]

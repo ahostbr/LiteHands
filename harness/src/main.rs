@@ -138,6 +138,13 @@ fn real_main() -> Result<i32, String> {
         for line in &task.cleanup {
             println!("  cleanup: {line}");
         }
+        let sc = &task.screen_checks;
+        if sc.near + sc.elsewhere + sc.none + sc.stale_refused + sc.repeat_refused + sc.skipped > 0 {
+            println!(
+                "  screen checks: near={} elsewhere={} none={} stale_refused={} repeat_refused={} skipped={} p50={:?} ms",
+                sc.near, sc.elsewhere, sc.none, sc.stale_refused, sc.repeat_refused, sc.skipped, sc.check_ms_p50
+            );
+        }
         if let Some(h) = &task.halt {
             println!(
                 "  break: ok={} sent={:?} halted={:?} latency_ms={:?} acts_after={:?}",

@@ -27,6 +27,13 @@ struct Args {
     settings_file: Option<PathBuf>,
     /// Run one harness task file to its end and exit (implies headless).
     script: Option<PathBuf>,
+    /// `--probe change`: measure the screen checks on the real desktop
+    /// against the fixture window, write a receipt, exit. Sends no input.
+    probe: Option<String>,
+    probe_seconds: u64,
+    probe_clock: bool,
+    /// Judge the whole monitor, not only the fixture window.
+    probe_whole_monitor: bool,
 }
 
 fn parse_args(argv: impl Iterator<Item = String>) -> Args {
@@ -38,6 +45,10 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         token_file: None,
         settings_file: None,
         script: None,
+        probe: None,
+        probe_seconds: 60,
+        probe_clock: true,
+        probe_whole_monitor: false,
     };
     let mut it = argv.peekable();
     while let Some(a) = it.next() {
@@ -60,6 +71,14 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
                     args.settings_file = Some(v.into());
                 }
             }
+            "--probe" => args.probe = it.next(),
+            "--seconds" => {
+                if let Some(v) = it.next() {
+                    args.probe_seconds = v.parse().unwrap_or(60);
+                }
+            }
+            "--no-clock" => args.probe_clock = false,
+            "--whole-monitor" => args.probe_whole_monitor = true,
             "--script" => {
                 if let Some(v) = it.next() {
                     args.script = Some(v.into());
@@ -131,6 +150,27 @@ fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
     }
 }
 
+/// `--probe <name>`: a measurement run that prints its receipt path. Run
+/// from the repository root (it finds `harness/` there).
+fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
+    let root = std::env::current_dir().unwrap_or_default();
+    let result = match name {
+        "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, log),
+        other => Err(format!("unknown probe {other:?} (change)")),
+    };
+    match result {
+        Ok(path) => {
+            println!("receipt: {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("LiteHands --probe {name}: {e}");
+            let _ = log.emit(lh_log::Stage::Task, "probe_error", serde_json::json!({ "probe": name, "error": e }));
+            1
+        }
+    }
+}
+
 /// T5.5 detection: the LiteSuite bridge answers on 127.0.0.1:7423.
 fn litesuite_bridge_open() -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7423));
@@ -146,6 +186,9 @@ fn main() {
     // -- logging (harness contract env honored by lh-log) -----------------
     let run_id = std::env::var("LITEHANDS_RUN_ID").unwrap_or_else(|_| "app".to_string());
     let log = Arc::new(Log::open(&run_id).expect("lh-log open"));
+    if let Some(probe) = args.probe.as_deref() {
+        std::process::exit(run_probe(probe, &args, &log));
+    }
     let safety = Safety::new(log.clone(), None);
 
     // -- settings + runtime ------------------------------------------------

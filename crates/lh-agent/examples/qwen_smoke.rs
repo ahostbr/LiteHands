@@ -63,7 +63,7 @@ fn run(base: &str, png: Vec<u8>, dir: &std::path::Path) -> Result<(), String> {
     let outcome = agent.run_task(TaskInput {
         task_id: "qwen-smoke".into(),
         transcript: "Why is this erroring? Point at what is wrong, then answer in one or two sentences.".into(),
-        shots: vec![Shot { monitor, w: 1280, h: 800, jpeg: to_jpeg(&png)? }],
+        shots: vec![Shot { monitor, w: 1280, h: 800, jpeg: to_jpeg(&png)?, gray: None }],
         system: None,
     })?;
     let secs = started.elapsed().as_secs_f64();
