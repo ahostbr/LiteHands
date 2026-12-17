@@ -1,7 +1,7 @@
 {
   "name": "litehands-ui",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "LiteHands web UI: plain TS + CSS, no framework — the same bundle the Tauri window and a LiteSuite panel load (T1466 WS5 T5.3).",
   "scripts": {
