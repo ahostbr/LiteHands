@@ -285,6 +285,7 @@ fn main() {
         })),
         resume: Some(Arc::new(move || rt_resume.resume("control-api"))),
         pending: Some(Arc::new(move || rt_pending.runner.pending().map(|p| p.to_json()))),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     let api = ControlApi::start_full(
         log.clone(),

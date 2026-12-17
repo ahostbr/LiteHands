@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"sess_fixture"}
+{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"Working on it."}]}}
+{"type":"result","subtype":"success","is_error":true,"duration_ms":300,"result":"boom: the CLI said no","session_id":"sess_fixture"}

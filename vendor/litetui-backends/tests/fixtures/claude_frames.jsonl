@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"sess_fixture","model":"fixture-model"}
+{"type":"assistant","message":{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"Hello from the CLI."}],"usage":{"input_tokens":8,"output_tokens":5}}}
+{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_fixture_2","name":"get_weather","input":{"city":"Osaka"}}]}}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"result":"Hello from the CLI.","session_id":"sess_fixture","usage":{"input_tokens":8,"output_tokens":5,"cache_read_input_tokens":0}}

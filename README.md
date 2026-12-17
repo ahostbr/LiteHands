@@ -5,9 +5,29 @@ Skydive: screenshots of every monitor go to a local vision model (Basalt on
 `127.0.0.1:8091` by default), which points, clicks, types and runs commands
 while you talk to it.
 
-**This repo is LOCAL ONLY.** No public GitHub repository exists until Ryan says
-so (T1466 decision D1). Do not push. Everything here is UNVERIFIED until Ryan
-has tried it.
+Free and open source under the MIT licence (`LICENSE`). Download the Windows
+installer from https://litesuite.dev/apps/litehands; the docs are at
+https://litesuite.dev/docs/litehands.
+
+## Install
+
+Run `LiteHands_<version>_x64-setup.exe`. It installs for the current user (no
+admin rights) with an LGPL build of FFmpeg under `ffmpeg\` for the video
+clips; `THIRD-PARTY-NOTICES.txt` lists every bundled component and its
+licence. LiteHands needs Basalt (or another OpenAI-compatible server) with a
+vision model loaded, and for voice a whisper.cpp server on `127.0.0.1:8080`.
+
+### Building the installer
+
+```
+python scripts/stage_ffmpeg.py        # copies the LGPL FFmpeg into app/src-tauri/ffmpeg/
+python scripts/third_party.py         # writes THIRD-PARTY-NOTICES.txt
+python scripts/make_icons.py          # the app icon set from assets/icon/
+cd app/src-tauri && cargo tauri build --bundles nsis
+```
+
+The version lives in `app/src-tauri/Cargo.toml`; the installer, the exe and
+the window's footer all read it from there.
 
 ## Layout
 
@@ -28,9 +48,9 @@ has tried it.
   `--headless` / `--script` modes.
 - `harness/`: the headless task-suite runner, suite v1, fixtures, baseline.
 
-The model-backend crate `litetui-backends` is a path dependency on the WS0
-worktree (`C:\Projects\.scratch\T1466-ws0`, branch `t1466/ws0-backends`, not
-merged), see the root `Cargo.toml`.
+The model-backend crate `litetui-backends` (from the LiteTUI Rust port) is
+vendored under `vendor/litetui-backends`; its `PROVENANCE.md` names the source
+commit and licence.
 
 ## Running
 

@@ -2,3 +2,6 @@
 harness/receipts/
 harness/sandbox/
 harness/downloads/
+# installer build inputs and outputs (scripts/stage_ffmpeg.py; release zip)
+app/src-tauri/ffmpeg/
+release/

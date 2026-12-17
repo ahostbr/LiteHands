@@ -286,6 +286,13 @@ footer {
   cursor: pointer;
   font-weight: 600;
 }
+
+#app-version {
+  align-self: flex-end;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
 /* -- confirm bar: the action waiting for a yes (amber, like its overlay ring) -- */
 
 #confirm-bar {

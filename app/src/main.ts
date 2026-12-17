@@ -229,6 +229,7 @@ async function refreshState(): Promise<void> {
     if (s.monitors) monitors = s.monitors;
     renderStatus(s.halted);
     if (s.pending !== undefined) renderPending(s.pending ?? null);
+    if (s.version) $<HTMLElement>("app-version").textContent = `v${s.version}`;
   } catch {
     setConnected(false);
   }

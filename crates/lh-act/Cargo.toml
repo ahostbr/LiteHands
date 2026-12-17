@@ -2,6 +2,7 @@
 name = "lh-act"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.88"
 description = "LiteHands actions + safety: input, overlay, tools, auto/confirm, panic (T1466 WS3, sub-ws3-actions.md)"
 

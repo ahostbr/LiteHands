@@ -2,6 +2,7 @@
 name = "lh-perceive"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.88"
 description = "LiteHands perception: all-monitor capture, idle snapshots, active video segments (T1466 WS2, sub-ws2-perception.md)"
 

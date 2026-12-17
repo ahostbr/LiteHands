@@ -1,0 +1,24 @@
+[package]
+name = "litetui-backends"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+description = "Model backends for the LiteTUI Rust port: OpenAI-compatible, Basalt, Anthropic API, Claude Code CLI."
+publish = false
+
+# Versions are pinned exactly, as litetui-terminal does. serde/serde_json match
+# litetui-terminal's pins so the workspace resolves to one copy of each.
+[dependencies]
+async-stream = "=0.3.6"
+eventsource-stream = "=0.2.3"
+futures-util = "=0.3.34"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "io-util", "process", "sync", "time"] }
+tracing = "=0.1.45"
+
+[dev-dependencies]
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "test-util", "time"] }
+tracing-subscriber = { version = "=0.3.22", features = ["json", "env-filter"] }

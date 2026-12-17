@@ -60,9 +60,22 @@ startup line prints 'video  on, FFmpeg <N>'.
 Until then every video request is refused with the server's own reason;
 lh-perceive falls back to PNG frames (video.rs select_parts).";
 
+/// Where the installer puts its LGPL ffmpeg, relative to LiteHands.exe:
+/// `app/src-tauri/tauri.conf.json` bundles `ffmpeg/*` as resources, which
+/// Tauri places beside the exe. The installer's output dir and this search
+/// path are two copies of one fact; the test below and the release check
+/// (an extracted installer must hold this path) keep them together.
+pub const BUNDLED_FFMPEG: &str = "ffmpeg/ffmpeg.exe";
+
+/// The bundled ffmpeg for an exe at `exe`.
+pub fn bundled_encoder(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    exe.parent().map(|d| d.join(BUNDLED_FFMPEG))
+}
+
 /// The ffmpeg that encodes clips: `LITEHANDS_FFMPEG` when set, else the
-/// LGPL build bundled beside Basalt (`~/.litesuite/llm/basalt-*/bin`, the
-/// newest folder first). Never PATH: whatever ffmpeg happens to be there
+/// LGPL build the installer put beside LiteHands.exe ([`BUNDLED_FFMPEG`]),
+/// else the LGPL build bundled beside Basalt (`~/.litesuite/llm/basalt-*/bin`,
+/// the newest folder first). Never PATH: whatever ffmpeg happens to be there
 /// (on this box a 2022 build shipped with RemotePC) is an unknown build
 /// under an unknown licence. `Err` says what was looked at, for the
 /// "video OFF" line.
@@ -70,6 +83,9 @@ pub fn find_encoder() -> Result<std::path::PathBuf, String> {
     if let Some(p) = std::env::var_os("LITEHANDS_FFMPEG") {
         let p = std::path::PathBuf::from(p);
         return if p.is_file() { Ok(p) } else { Err(format!("LITEHANDS_FFMPEG={} is not a file", p.display())) };
+    }
+    if let Some(p) = std::env::current_exe().ok().and_then(|e| bundled_encoder(&e)).filter(|p| p.is_file()) {
+        return Ok(p);
     }
     let home = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
     let llm = std::path::Path::new(&home).join(".litesuite").join("llm");
@@ -124,6 +140,16 @@ mod tests {
         assert!(matches!(got, Some(VideoLine::Off { .. })));
         assert!(check_log_file(&dir.join("missing.log")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_bundled_encoder_is_where_the_installer_puts_it() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../../../app/src-tauri/tauri.conf.json")).unwrap();
+        let resources = &conf["bundle"]["resources"];
+        let target = resources["ffmpeg/"].as_str().expect("tauri.conf.json bundles ffmpeg/");
+        assert_eq!(format!("{target}ffmpeg.exe"), BUNDLED_FFMPEG, "installer output dir == search path");
+        let exe = std::path::Path::new(r"C:\Program Files\LiteHands\LiteHands.exe");
+        assert_eq!(bundled_encoder(exe).unwrap(), std::path::Path::new(r"C:\Program Files\LiteHands\ffmpeg/ffmpeg.exe"));
     }
 
     #[test]

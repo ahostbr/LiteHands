@@ -2,6 +2,7 @@
 name = "lh-agent"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.88"
 description = "LiteHands agent loop, backend choice, control API, memory (T1466 WS5, sub-ws5-shell.md)"
 

@@ -2,6 +2,7 @@
 name = "litehands-app"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.88"
 description = "LiteHands app shell: Tauri window + tray + control API wiring (T1466 WS5, sub-ws5-shell.md T5.3/T5.5)"
 

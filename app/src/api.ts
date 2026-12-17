@@ -32,6 +32,8 @@ export interface State {
   modes?: Modes;
   monitors?: number[];
   pending?: Pending | null;
+  /** The app's version (its CARGO_PKG_VERSION), for the footer. */
+  version?: string;
 }
 
 export interface LogEntry {

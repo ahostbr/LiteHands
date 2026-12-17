@@ -2,6 +2,7 @@
 name = "harness"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.88"
 description = "LiteHands headless task-suite runner (T1466 WS1, sub-ws1-harness.md T1.2/T1.4)"
 

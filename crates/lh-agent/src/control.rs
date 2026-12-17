@@ -84,6 +84,8 @@ pub struct Controls {
     pub confirm: Option<ConfirmHandler>,
     pub resume: Option<ResumeHandler>,
     pub pending: Option<PendingProvider>,
+    /// The app's version (its own CARGO_PKG_VERSION), shown in the UI footer.
+    pub version: Option<String>,
 }
 
 pub struct ControlApi {
@@ -511,6 +513,9 @@ fn state_snapshot(state: &ServerState) -> serde_json::Value {
     if let Some(pending) = &state.controls.pending {
         v["pending"] = pending().unwrap_or(serde_json::Value::Null);
     }
+    if let Some(version) = &state.controls.version {
+        v["version"] = json!(version);
+    }
     v
 }
 
@@ -878,6 +883,7 @@ mod tests {
                 resume_safety.resume("control-api")
             })),
             pending: Some(Arc::new(move || w2.lock().unwrap().clone())),
+            version: Some("9.8.7".into()),
         };
         let mut api = ControlApi::start_full(
             log, safety.clone(), Arc::new(|_, _| Ok(())), None, None, None, 0, Some(dir.join("token")), controls,
@@ -888,6 +894,7 @@ mod tests {
         let (_, body) = http(port, "GET /state HTTP/1.1", Some(&token), "");
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["pending"]["id"], json!(4));
+        assert_eq!(parsed["version"], json!("9.8.7"), "the app's version, for the footer");
 
         let (status, _) = http(port, "POST /confirm HTTP/1.1", Some(&token), r#"{"yes":true,"id":5}"#);
         assert_eq!(status, 409, "an answer for another action");

@@ -2,6 +2,7 @@
 name = "lh-voice"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.88"
 description = "LiteHands voice: mic+VAD, always/PTT modes, whisper STT, TTS, barge-in, typed chat (T1466 WS4, sub-ws4-voice.md)"
 
