@@ -37,6 +37,8 @@ const listenAlways = $<HTMLButtonElement>("listen-always");
 const listenPtt = $<HTMLButtonElement>("listen-ptt");
 const actAuto = $<HTMLButtonElement>("act-auto");
 const actConfirm = $<HTMLButtonElement>("act-confirm");
+const visionVideo = $<HTMLButtonElement>("vision-video");
+const visionShots = $<HTMLButtonElement>("vision-shots");
 const confirmBar = $<HTMLElement>("confirm-bar");
 const confirmSummary = $<HTMLElement>("confirm-summary");
 const confirmYes = $<HTMLButtonElement>("confirm-yes");
@@ -88,6 +90,8 @@ function renderModes(): void {
   listenPtt.classList.toggle("on", modes.listen === "ptt");
   actAuto.classList.toggle("on", modes.act === "auto");
   actConfirm.classList.toggle("on", modes.act === "confirm");
+  visionVideo.classList.toggle("on", modes.vision === "video");
+  visionShots.classList.toggle("on", modes.vision === "screenshots");
   if (backendSelect.value !== modes.backend) backendSelect.value = modes.backend;
   hardStep.checked = modes.hard_step_claude;
 }
@@ -323,6 +327,8 @@ listenAlways.addEventListener("click", () => void applyMode({ listen: "always" }
 listenPtt.addEventListener("click", () => void applyMode({ listen: "ptt" }));
 actAuto.addEventListener("click", () => void applyMode({ act: "auto" }));
 actConfirm.addEventListener("click", () => void applyMode({ act: "confirm" }));
+visionVideo.addEventListener("click", () => void applyMode({ vision: "video" }));
+visionShots.addEventListener("click", () => void applyMode({ vision: "screenshots" }));
 backendSelect.addEventListener("change", () => void applyMode({ backend: backendSelect.value }));
 hardStep.addEventListener("change", () => void applyMode({ hard_step_claude: hardStep.checked }));
 async function haltNow(): Promise<void> {

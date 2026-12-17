@@ -14,6 +14,43 @@ use litetui_backends::request::{ContentPart, VideoUrl};
 
 use crate::agent::Shot;
 
+/// What a streaming task's turns carry of each monitor that changed. Ryan,
+/// 2026-12-17: "allow the user to pick which one he wants in the end, a
+/// toggle for either or". Both come from the same stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vision {
+    /// The clip since the model's last look, then the latest picture.
+    Video,
+    /// The latest picture only.
+    Screenshots,
+}
+
+impl Vision {
+    pub fn parse(s: &str) -> Result<Vision, String> {
+        match s {
+            "video" => Ok(Vision::Video),
+            "screenshots" => Ok(Vision::Screenshots),
+            other => Err(format!("vision must be video|screenshots, got {other}")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Vision::Video => "video",
+            Vision::Screenshots => "screenshots",
+        }
+    }
+}
+
+/// The vision setting as the loop reads it at each task's start: shared
+/// with the app's settings, so a toggle needs no new loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionSettings {
+    pub mode: Vision,
+    /// The most frames the server samples from one clip (Basalt 4..=768).
+    pub max_frames: u32,
+}
+
 pub trait Motion: Send + Sync {
     /// Start streaming every monitor for this task. `Err(why)` when there is
     /// no stream at all: the task then works from screenshots.
@@ -33,7 +70,7 @@ pub trait Motion: Send + Sync {
 /// client as remote and refuses paths ("a file path needs --image-dir on
 /// the server. A data: URL always works", its 400 on 2026-12-17), and the
 /// engine's flags are not LiteHands' to change.
-pub fn clip_parts(clip: &Clip) -> Result<[ContentPart; 2], String> {
+pub fn clip_parts(clip: &Clip, max_frames: u32) -> Result<[ContentPart; 2], String> {
     use base64::Engine as _;
     let bytes = std::fs::read(&clip.path).map_err(|e| format!("clip {}: {e}", clip.path.display()))?;
     let url = format!("data:video/mp4;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
@@ -54,7 +91,7 @@ pub fn clip_parts(clip: &Clip) -> Result<[ContentPart; 2], String> {
             video_url: VideoUrl {
                 url,
                 fps: Some(clip.fps.min(60) as u8),
-                max_frames: Some(clip.frames.clamp(4, 768) as u16),
+                max_frames: Some(clip.frames.min(max_frames as usize).clamp(4, 768) as u16),
             },
         },
     ])
@@ -72,13 +109,31 @@ mod tests {
         let path = dir.join("m2-1.mp4");
         std::fs::write(&path, b"LHFIXMP4").unwrap();
         let clip = Clip { monitor: 2, path, fps: 3, frames: 1000, distinct: 7, seconds: 4.0, bytes: 8, encode_ms: 5 };
-        let [note, video] = clip_parts(&clip).unwrap();
+        let [note, video] = clip_parts(&clip, 768).unwrap();
         let ContentPart::Text { text } = note else { panic!("text first") };
         assert!(text.contains("monitor 2") && text.contains("point in the picture"), "{text}");
         let ContentPart::VideoUrl { video_url } = video else { panic!("video second") };
         assert_eq!(video_url.url, "data:video/mp4;base64,TEhGSVhNUDQ=");
         assert_eq!((video_url.fps, video_url.max_frames), (Some(3), Some(768)));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(clip_parts(&clip).is_err(), "a missing clip file is an error, not an empty video");
+        assert!(clip_parts(&clip, 768).is_err(), "a missing clip file is an error, not an empty video");
+    }
+
+    #[test]
+    fn max_frames_caps_what_the_server_samples() {
+        let dir = std::env::temp_dir().join("lh-agent-motion-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m0.mp4");
+        std::fs::write(&path, b"x").unwrap();
+        let clip = Clip { monitor: 0, path, fps: 3, frames: 30, distinct: 30, seconds: 10.0, bytes: 1, encode_ms: 1 };
+        let frames = |cap| match clip_parts(&clip, cap).unwrap() {
+            [_, ContentPart::VideoUrl { video_url }] => video_url.max_frames,
+            _ => None,
+        };
+        assert_eq!((frames(8), frames(16), frames(30), frames(2)), (Some(8), Some(16), Some(30), Some(4)));
+        assert_eq!(Vision::parse("screenshots"), Ok(Vision::Screenshots));
+        assert!(Vision::parse("pictures").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

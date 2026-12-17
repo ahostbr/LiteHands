@@ -37,6 +37,9 @@ struct Args {
     /// `--stream`: the change probe reads the active stream (DXGI
     /// duplication and its dirty rectangles) instead of BitBlt.
     probe_stream: bool,
+    /// `--probe ab`: runs per arm per task, and the arms.
+    probe_n: usize,
+    probe_arms: String,
 }
 
 fn parse_args(argv: impl Iterator<Item = String>) -> Args {
@@ -53,6 +56,8 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         probe_clock: true,
         probe_whole_monitor: false,
         probe_stream: false,
+        probe_n: 10,
+        probe_arms: "shots,video8,video16,video30".into(),
     };
     let mut it = argv.peekable();
     while let Some(a) = it.next() {
@@ -84,6 +89,16 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
             "--no-clock" => args.probe_clock = false,
             "--whole-monitor" => args.probe_whole_monitor = true,
             "--stream" => args.probe_stream = true,
+            "--n" => {
+                if let Some(v) = it.next() {
+                    args.probe_n = v.parse().unwrap_or(10);
+                }
+            }
+            "--arms" => {
+                if let Some(v) = it.next() {
+                    args.probe_arms = v;
+                }
+            }
             "--script" => {
                 if let Some(v) = it.next() {
                     args.script = Some(v.into());
@@ -162,9 +177,11 @@ fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
     let result = match name {
         "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, args.probe_stream, log),
         "stream" => litehands_app_lib::probe::run_stream_probe(&root, args.probe_seconds, log),
+        "ab" => litehands_app_lib::probe::ab_arms(&args.probe_arms)
+            .and_then(|arms| litehands_app_lib::probe::run_ab_probe(&root, args.probe_n, &arms, "http://127.0.0.1:8091", log)),
         "video" => litehands_app_lib::probe::run_video_probe(&root, args.probe_seconds, "http://127.0.0.1:8091", log),
         "controls" => litehands_app_lib::probe::run_controls_probe(&root, log),
-        other => Err(format!("unknown probe {other:?} (change, controls, stream, video)")),
+        other => Err(format!("unknown probe {other:?} (change, controls, stream, video, ab)")),
     };
     match result {
         Ok(path) => {

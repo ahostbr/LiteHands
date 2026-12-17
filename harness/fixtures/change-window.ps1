@@ -6,7 +6,8 @@
 # - a clock ticking every second (noise: must not count as a change);
 # - a caret-like 2 px bar blinking every 530 ms (noise);
 # - every 5 s one more word on a line (a real change). Each word is logged
-#   as "change <unix ms>" to -Log right after it is painted.
+#   as "change <unix ms> <word> <cleared>" to -Log right after it is painted
+#   (cleared = 1 when the line was emptied first, every 8th word).
 #
 # -Clock 0 leaves the clock out. The window closes itself after
 # -Seconds, so a crashed probe leaves nothing behind.
@@ -85,10 +86,13 @@ $timer.Add_Tick({
     if ($now - $state.lastWord -ge 5000) {
         $state.lastWord = $now
         $state.n += 1
-        if ($state.n % 8 -eq 0) { $words.Text = '' }
-        $words.Text = ($words.Text + ' ' + $pool[$state.n % $pool.Length]).Trim()
+        $cleared = [int]($state.n % 8 -eq 0)
+        if ($cleared) { $words.Text = '' }
+        $word = $pool[$state.n % $pool.Length]
+        $words.Text = ($words.Text + ' ' + $word).Trim()
         $words.Refresh()
-        Add-Content -Path $Log -Value "change $(Now-Ms)" -Encoding ascii
+        # "change <ms> <word> <1 when the line was cleared first>"
+        Add-Content -Path $Log -Value "change $(Now-Ms) $word $cleared" -Encoding ascii
     }
     if ($now - $started -ge $Seconds * 1000) { $form.Close() }
 })

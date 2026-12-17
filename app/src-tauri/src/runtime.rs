@@ -60,6 +60,29 @@ pub struct AppSettings {
     /// auto | confirm
     pub act: String,
     pub control_port: u16,
+    /// video | screenshots: what a task's turns carry of each changed
+    /// monitor (Ryan 2026-12-17, "a toggle for either or").
+    #[serde(default = "default_vision")]
+    pub vision: String,
+    /// The most frames the model server samples from one clip.
+    #[serde(default = "default_video_max_frames")]
+    pub video_max_frames: u32,
+}
+
+fn default_vision() -> String {
+    "video".into()
+}
+
+fn default_video_max_frames() -> u32 {
+    lh_agent::agent::DEFAULT_CLIP_FRAMES
+}
+
+/// The vision setting as the loop reads it.
+fn vision_of(s: &AppSettings) -> lh_agent::motion::VisionSettings {
+    lh_agent::motion::VisionSettings {
+        mode: lh_agent::motion::Vision::parse(&s.vision).unwrap_or(lh_agent::motion::Vision::Video),
+        max_frames: s.video_max_frames.clamp(4, 768),
+    }
 }
 
 impl Default for AppSettings {
@@ -72,6 +95,8 @@ impl Default for AppSettings {
             listen: "always".into(),
             act: "auto".into(),
             control_port: lh_agent::control::DEFAULT_PORT,
+            vision: default_vision(),
+            video_max_frames: default_video_max_frames(),
         }
     }
 }
@@ -341,6 +366,7 @@ fn build_loop(
     log: &Arc<Log>,
     busy: &Arc<AtomicBool>,
     stream: &StreamSlot,
+    vision: &Arc<Mutex<lh_agent::motion::VisionSettings>>,
 ) -> Result<AgentLoop, String> {
     let primary = build_backend(&settings_to_backend(s))?;
     let escalation = build_escalation(s)?;
@@ -359,6 +385,7 @@ fn build_loop(
     .with_screens(Arc::new(capture_shots))
     .with_probe(Arc::new(DesktopProbe { stream: stream.clone() }))
     .with_motion(Arc::new(DesktopMotion { stream: stream.clone(), log: log.clone() }))
+    .with_vision(vision.clone())
     .with_cloud_endpoints(cloud_endpoint(s), escalation_cloud))
 }
 
@@ -555,6 +582,8 @@ pub struct Runtime {
     busy: Arc<AtomicBool>,
     /// The running task's active stream, shared by every loop.
     pub stream: StreamSlot,
+    /// Video or screenshots, shared by every loop.
+    pub vision: Arc<Mutex<lh_agent::motion::VisionSettings>>,
     /// Swapped wholesale when the backend or the hard-step switch changes;
     /// a task in flight keeps the loop it started with.
     pub loop_cell: RwLock<Arc<AgentLoop>>,
@@ -591,7 +620,8 @@ impl Runtime {
         let tools = Tools::new(log.clone(), safety.clone(), None, Arc::new(ShellLauncher));
         let busy = Arc::new(AtomicBool::new(false));
         let stream: StreamSlot = Arc::new(Mutex::new(None));
-        let loop_ = build_loop(&settings, &runner, &tools, &safety, &log, &busy, &stream)?;
+        let vision = Arc::new(Mutex::new(vision_of(&settings)));
+        let loop_ = build_loop(&settings, &runner, &tools, &safety, &log, &busy, &stream, &vision)?;
         let settings = Arc::new(Mutex::new(settings));
         Ok(Arc::new(Self {
             log,
@@ -603,6 +633,7 @@ impl Runtime {
             tools,
             busy,
             stream,
+            vision,
             loop_cell: RwLock::new(Arc::new(loop_)),
             ptt_held: Arc::new(AtomicBool::new(false)),
             ptt_installed: AtomicBool::new(false),
@@ -618,6 +649,7 @@ impl Runtime {
             act: s.act.clone(),
             backend: s.backend.clone(),
             hard_step_claude: s.hard_step_claude,
+            vision: s.vision.clone(),
         }
     }
 
@@ -654,6 +686,10 @@ impl Runtime {
             if let Some(v) = body.get("hard_step_claude").and_then(Value::as_bool) {
                 c.hard_step_claude = v;
             }
+            if let Some(v) = body.get("vision").and_then(Value::as_str) {
+                lh_agent::motion::Vision::parse(v)?;
+                c.vision = v.to_string();
+            }
             c
         };
 
@@ -666,7 +702,7 @@ impl Runtime {
         // 2. Backend-affecting change: build the new loop FIRST so a
         //    failure leaves every old state intact.
         if loop_rebuild {
-            let new_loop = build_loop(&candidate, &self.runner, &self.tools, &self.safety, &self.log, &self.busy, &self.stream)?;
+            let new_loop = build_loop(&candidate, &self.runner, &self.tools, &self.safety, &self.log, &self.busy, &self.stream, &self.vision)?;
             *self.loop_cell.write().unwrap() = Arc::new(new_loop);
         }
 
@@ -678,6 +714,8 @@ impl Runtime {
         if old.act != candidate.act {
             self.runner.set_mode(parse_act(&candidate.act));
         }
+        // Read by every loop at its next task's start.
+        *self.vision.lock().unwrap() = vision_of(&candidate);
         if old.listen != candidate.listen {
             // A mode switch resets the PTT flag (WS4's set_mode does the
             // same to the detector): a held key must not leak across.
@@ -1020,6 +1058,24 @@ mod tests {
         // Corrupt file falls back to defaults, not a panic.
         std::fs::write(&path, b"{not json").unwrap();
         assert_eq!(AppSettings::load(&path).backend, "basalt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ryan's toggle: video | screenshots, checked, saved, and read by the
+    /// loops at their next task (no loop rebuild).
+    #[test]
+    fn the_vision_toggle_validates_and_reaches_the_loops() {
+        let (rt, _log, dir) = test_rt("vision");
+        assert_eq!(rt.snapshot().vision, "video");
+        assert!(rt.apply_mode(json!({ "vision": "pictures" })).is_err());
+        let snap = rt.apply_mode(json!({ "vision": "screenshots" })).unwrap();
+        assert_eq!(snap.vision, "screenshots");
+        assert_eq!(rt.vision.lock().unwrap().mode, lh_agent::motion::Vision::Screenshots);
+        let saved = std::fs::read_to_string(&rt.settings_path).unwrap();
+        assert!(saved.contains("\"vision\": \"screenshots\""), "{saved}");
+        // An older settings file without the field loads as video.
+        let old: AppSettings = serde_json::from_str(r#"{"backend":"basalt","base_url":null,"model":null,"hard_step_claude":false,"listen":"always","act":"auto","control_port":7431}"#).unwrap();
+        assert_eq!((old.vision.as_str(), old.video_max_frames), ("video", lh_agent::agent::DEFAULT_CLIP_FRAMES));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

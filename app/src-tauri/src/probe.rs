@@ -501,7 +501,7 @@ pub fn run_video_probe(root: &Path, seconds: u64, base_url: &str, log: &Arc<Log>
                         window. What text is in that window, and what changes in it from the start of the video \
                         to the end? Answer in at most four sentences.";
         let mut parts = vec![litetui_backends::request::ContentPart::Text { text: question.to_string() }];
-        parts.extend(lh_agent::motion::clip_parts(&clip)?);
+        parts.extend(lh_agent::motion::clip_parts(&clip, clip.frames as u32)?);
         let backend = build_backend(&BackendSettings { base_url: Some(base_url.to_string()), ..BackendSettings::default() })?;
         let _ = log.emit(Stage::Model, "probe_start", json!({ "probe": "video", "clip_frames": clip.frames, "clip_bytes": clip.bytes }));
         let asked = ask_once(&backend, &ModelChoice::Served { base_url: base_url.to_string() }, parts, Some("none"), Some(400));
@@ -542,6 +542,285 @@ pub fn run_video_probe(root: &Path, seconds: u64, base_url: &str, log: &Arc<Log>
     result
 }
 
+// ---------------------------------------------------------------------------
+// --probe ab: video vs screenshots, the same tasks, interleaved
+// ---------------------------------------------------------------------------
+
+/// One arm of the A/B: what a task's turns carry.
+#[derive(Clone, Copy, Debug)]
+pub struct Arm {
+    pub name: &'static str,
+    pub vision: lh_agent::motion::VisionSettings,
+}
+
+/// The arms Sentinel 9c2a1250 asked for: screenshots, and video at three
+/// max_frames settings so video gets its best shot.
+pub fn ab_arms(names: &str) -> Result<Vec<Arm>, String> {
+    use lh_agent::motion::{Vision, VisionSettings};
+    names
+        .split(',')
+        .map(|n| {
+            let (name, mode, max_frames) = match n.trim() {
+                "shots" => ("shots", Vision::Screenshots, lh_agent::agent::DEFAULT_CLIP_FRAMES),
+                "video8" => ("video8", Vision::Video, 8),
+                "video16" => ("video16", Vision::Video, 16),
+                "video30" => ("video30", Vision::Video, 30),
+                other => return Err(format!("unknown arm {other:?} (shots, video8, video16, video30)")),
+            };
+            Ok(Arm { name, vision: VisionSettings { mode, max_frames } })
+        })
+        .collect()
+}
+
+/// The A/B tasks: no clicks, no keys, no window opened; the only tool they
+/// need is a hidden `Start-Sleep`, during which the fixture changes.
+pub const AB_TASKS: [(&str, &str); 2] = [
+    (
+        "words",
+        "Use run_command to run exactly this PowerShell command: Start-Sleep -Seconds 6 . After it returns, \
+         look at the small dark window titled 'LiteHands change fixture' near the bottom-right corner of the \
+         rightmost monitor. Which words were added to its line of words while the command ran? Answer with \
+         only those words, separated by spaces, and nothing else.",
+    ),
+    (
+        "clock",
+        "Use run_command to run exactly this PowerShell command: Start-Sleep -Seconds 3 . After it returns, \
+         read the clock in the small dark window titled 'LiteHands change fixture' near the bottom-right corner \
+         of the rightmost monitor. Answer with only the time it shows, as HH:mm:ss, and nothing else.",
+    ),
+];
+
+/// The fixture's words in an answer, lowercased.
+pub fn answer_words(answer: &str) -> std::collections::BTreeSet<String> {
+    const POOL: [&str; 13] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima", "mike"];
+    answer
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .map(str::to_ascii_lowercase)
+        .filter(|w| POOL.contains(&w.as_str()))
+        .collect()
+}
+
+/// Seconds of the day in an answer's first HH:mm:ss.
+pub fn answer_clock(answer: &str) -> Option<i64> {
+    let b = answer.as_bytes();
+    (0..b.len().saturating_sub(7)).find_map(|i| {
+        let s = std::str::from_utf8(&b[i..i + 8]).ok()?;
+        let p: Vec<&str> = s.split(':').collect();
+        if p.len() != 3 || p.iter().any(|x| x.len() != 2 || !x.bytes().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        let (h, m, s): (i64, i64, i64) = (p[0].parse().ok()?, p[1].parse().ok()?, p[2].parse().ok()?);
+        (h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
+    })
+}
+
+/// p50 and p90 of a list (nearest rank).
+pub fn p50_p90(v: &[u64]) -> (Option<u64>, Option<u64>) {
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    let at = |q: f64| (!v.is_empty()).then(|| v[(((v.len() as f64) * q).ceil() as usize).saturating_sub(1).min(v.len() - 1)]);
+    (at(0.5), at(0.9))
+}
+
+/// This machine's offset from UTC, in seconds, for the fixture's clock.
+fn local_offset_s() -> i64 {
+    std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-Command", "[int][DateTimeOffset]::Now.Offset.TotalSeconds"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// One task run's numbers, read back from its log lines.
+fn ab_metrics(lines: &[Value]) -> Value {
+    let of = |ev: &'static str| lines.iter().filter(move |l| l["event"] == ev).map(|l| &l["data"]);
+    let end = of("task_end").next().cloned().unwrap_or(Value::Null);
+    let turns: Vec<Value> = of("turn_end")
+        .map(|d| json!({ "turn": d["turn"], "first_token_ms": d["first_token_ms"], "model_ms": d["model_ms"], "turn_ms": d["turn_ms"],
+                         "prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"], "tool_calls": d["tool_calls"] }))
+        .collect();
+    let media: Vec<Value> = of("turn_media").cloned().collect();
+    json!({ "task_end": end, "turns": turns, "media": media,
+            "answer": of("turn_end").last().map(|d| d["text"].clone()).unwrap_or(Value::Null) })
+}
+
+/// RUNTIME ONLY: Ryan 2026-12-17 via Sentinel 9c2a1250, "need to figure out
+/// what's going to be faster, video or screenshots". The same tasks on the
+/// same engine, each arm interleaved with the others run by run, `n` runs
+/// per arm per task. Input goes to a recording backend and launches to a
+/// recording launcher: no click, key or window reaches the desktop. The only
+/// window is the change fixture.
+pub fn run_ab_probe(root: &Path, n: usize, arms: &[Arm], base_url: &str, log: &Arc<Log>) -> Result<PathBuf, String> {
+    use lh_act::actions::{ActionRunner, Mode};
+    use lh_act::input::RecordingBackend;
+    use lh_act::tools::{RecordingLauncher, Tools};
+    use lh_agent::agent::{AgentLoop, ModelChoice, TaskInput};
+    use lh_agent::backend::{BackendSettings, build_backend};
+    let started = Instant::now();
+    let layout = lh_perceive::capture::enumerate()?;
+    let fm = *layout.monitors().iter().max_by_key(|m| m.left + m.width as i32).ok_or("no monitor")?;
+    let (x, y) = (fm.left + fm.width as i32 - 480, fm.top + fm.height as i32 - 300);
+    let fixture = root.join("harness").join("fixtures").join("change-window.ps1");
+    let tmp = std::env::temp_dir().join(format!("lh-ab-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let events = tmp.join("fixture.log");
+    let fixture_err = tmp.join("fixture.err");
+    let args: Vec<String> = vec![
+        "-Log".into(), events.display().to_string(),
+        "-X".into(), x.to_string(), "-Y".into(), y.to_string(),
+        "-Seconds".into(), "7200".into(), "-Clock".into(), "1".into(),
+    ];
+    let mut child = spawn_fixture(&fixture, &args, &fixture_err)?;
+    let result = (|| -> Result<PathBuf, String> {
+        wait_for_window("LiteHands change fixture", Duration::from_secs(20)).map_err(|e| {
+            format!("{e}; fixture said: {}", std::fs::read_to_string(&fixture_err).unwrap_or_default().trim())
+        })?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let offset = local_offset_s();
+        let ab_log = Arc::new(Log::open_at("probe-ab", &tmp).map_err(|e| e.to_string())?);
+        let safety = Safety::new(ab_log.clone(), Some("probe-ab".into()));
+        let input = Arc::new(RecordingBackend::new());
+        let runner = ActionRunner::new(input.clone(), safety.clone(), ab_log.clone(), None, Mode::Auto);
+        let tools = Tools::new(ab_log.clone(), safety.clone(), None, Arc::new(RecordingLauncher::new()));
+        let stream: crate::runtime::StreamSlot = Arc::new(std::sync::Mutex::new(None));
+        let vision = Arc::new(std::sync::Mutex::new(arms[0].vision));
+        let backend = build_backend(&BackendSettings { base_url: Some(base_url.to_string()), ..BackendSettings::default() })?;
+        let agent = AgentLoop::new(backend, None, false, runner, tools, safety.clone(), ab_log.clone(), ModelChoice::Served { base_url: base_url.to_string() })?
+            .with_screens(Arc::new(crate::runtime::capture_shots))
+            .with_probe(Arc::new(crate::runtime::DesktopProbe { stream: stream.clone() }))
+            .with_motion(Arc::new(crate::runtime::DesktopMotion { stream: stream.clone(), log: ab_log.clone() }))
+            .with_vision(vision.clone());
+        let _ = log.emit(Stage::Task, "probe_start", json!({ "probe": "ab", "n": n, "arms": arms.iter().map(|a| a.name).collect::<Vec<_>>() }));
+        let mut runs = Vec::new();
+        for i in 0..n {
+            for (ti, (task, spoken)) in AB_TASKS.iter().enumerate() {
+                // Rotate the arm order every run: ABCD, BCDA, ... so no arm
+                // always follows another (the server's caches, the clock).
+                for k in 0..arms.len() {
+                    let arm = arms[(i + ti + k) % arms.len()];
+                    *vision.lock().unwrap() = arm.vision;
+                    let task_id = format!("ab-{task}-{}-{i}", arm.name);
+                    let input = TaskInput { task_id: task_id.clone(), transcript: spoken.to_string(), shots: vec![], system: None };
+                    let t0 = Instant::now();
+                    let outcome = agent.run_task(input);
+                    let wall_ms = t0.elapsed().as_millis() as u64;
+                    let text = std::fs::read_to_string(ab_log.path()).unwrap_or_default();
+                    let lines: Vec<Value> = text
+                        .lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .filter(|l| l["task_id"] == task_id.as_str())
+                        .collect();
+                    let m = ab_metrics(&lines);
+                    let looks: Vec<i64> = m["media"].as_array().map(|a| a.iter().filter_map(|d| d["at_ms"].as_i64()).collect()).unwrap_or_default();
+                    let answer = m["answer"].as_str().unwrap_or("").to_string();
+                    let (success, truth) = match (*task, looks.first(), looks.get(1)) {
+                        ("words", Some(&a), Some(&b)) => {
+                            let added: std::collections::BTreeSet<String> =
+                                read_words(&events).into_iter().filter(|w| w.0 > a && w.0 <= b).map(|w| w.1).collect();
+                            (answer_words(&answer) == added && !added.is_empty(), json!(added))
+                        }
+                        ("clock", _, Some(&b)) => {
+                            let truth_s = ((b / 1000) + offset).rem_euclid(86_400);
+                            let got = answer_clock(&answer);
+                            let ok = got.is_some_and(|g| {
+                                let d = (g - truth_s).rem_euclid(86_400);
+                                d <= 2 || d >= 86_400 - 2
+                            });
+                            (ok, json!(format!("{:02}:{:02}:{:02}", truth_s / 3600, truth_s % 3600 / 60, truth_s % 60)))
+                        }
+                        _ => (false, Value::Null),
+                    };
+                    let row = json!({
+                        "task": task, "arm": arm.name, "run": i, "task_id": task_id,
+                        "outcome": format!("{:?}", outcome.as_ref().map_err(|e| e.clone())),
+                        "success": success, "truth": truth, "answer": answer, "wall_ms": wall_ms,
+                        "metrics": m,
+                    });
+                    let _ = log.emit(Stage::Task, "probe_ab_run", json!({ "task": task, "arm": arm.name, "run": i, "success": success, "wall_ms": wall_ms }));
+                    runs.push(row);
+                    if safety.is_halted() {
+                        return Err("halted".into());
+                    }
+                }
+            }
+        }
+        if !input.names().is_empty() {
+            return Err(format!("the model tried input during the A/B (recorded, not sent): {:?}", input.names()));
+        }
+        let summary = ab_summary(&runs, arms);
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let receipt = json!({
+            "probe": "ab",
+            "ts": lh_log::ts_now(),
+            "app": exe,
+            "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else if exe.to_lowercase().contains("\\debug\\") { "debug" } else { "unknown" },
+            "server": base_url,
+            "n_per_arm_per_task": n,
+            "arms": arms.iter().map(|a| json!({ "name": a.name, "mode": a.vision.mode.as_str(), "max_frames": a.vision.max_frames })).collect::<Vec<_>>(),
+            "tasks": AB_TASKS.iter().map(|(t, s)| json!({ "id": t, "spoken": s })).collect::<Vec<_>>(),
+            "summary": summary,
+            "runs": runs,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        let dir = root.join("harness").join("receipts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}-probe-ab.json", lh_log::ts_now().replace(':', "-")));
+        std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let _ = log.emit(Stage::Task, "probe_end", json!({ "probe": "ab", "receipt": path.display().to_string() }));
+        Ok(path)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+/// Per task and arm: p50/p90 of the task's end-to-end time and of the
+/// media turn's numbers (the turn after the first look, where the arms
+/// differ), and the success rate.
+pub fn ab_summary(runs: &[Value], arms: &[Arm]) -> Value {
+    let mut out = serde_json::Map::new();
+    for (task, _) in AB_TASKS {
+        let mut per = serde_json::Map::new();
+        for arm in arms {
+            let rs: Vec<&Value> = runs.iter().filter(|r| r["task"] == task && r["arm"] == arm.name).collect();
+            let u = |f: &dyn Fn(&Value) -> Option<u64>| -> Vec<u64> { rs.iter().filter_map(|r| f(r)).collect() };
+            // The turn that follows the media (turn 1: the second request).
+            let t1 = |key: &str| -> Vec<u64> {
+                rs.iter().filter_map(|r| r["metrics"]["turns"].get(1).and_then(|t| t[key].as_u64())).collect()
+            };
+            let e2e = u(&|r: &Value| r["metrics"]["task_end"]["duration_ms"].as_u64());
+            let look = u(&|r: &Value| r["metrics"]["media"].get(1).and_then(|m| m["look_ms"].as_u64()));
+            let clip = u(&|r: &Value| {
+                r["metrics"]["media"].get(1).and_then(|m| m["clips"].as_array()).map(|c| c.iter().filter_map(|x| x["clip_ms"].as_u64()).sum())
+            });
+            let pair = |v: Vec<u64>| {
+                let (a, b) = p50_p90(&v);
+                json!({ "p50": a, "p90": b, "n": v.len() })
+            };
+            let ok = rs.iter().filter(|r| r["success"] == true).count();
+            per.insert(
+                arm.name.to_string(),
+                json!({
+                    "runs": rs.len(),
+                    "success": ok,
+                    "success_rate": if rs.is_empty() { Value::Null } else { json!((ok as f64 / rs.len() as f64 * 1000.0).round() / 1000.0) },
+                    "task_ms": pair(e2e),
+                    "media_turn_first_token_ms": pair(t1("first_token_ms")),
+                    "media_turn_model_ms": pair(t1("model_ms")),
+                    "media_turn_prompt_tokens": pair(t1("prompt_tokens")),
+                    "look_ms": pair(look),
+                    "clip_ms": pair(clip),
+                }),
+            );
+        }
+        out.insert(task.to_string(), Value::Object(per));
+    }
+    Value::Object(out)
+}
+
 fn wait_for_window(title: &str, within: Duration) -> Result<isize, String> {
     let until = Instant::now() + within;
     while Instant::now() < until {
@@ -554,10 +833,19 @@ fn wait_for_window(title: &str, within: Duration) -> Result<isize, String> {
 }
 
 fn read_changes(path: &Path) -> Vec<i64> {
+    read_words(path).into_iter().map(|w| w.0).collect()
+}
+
+/// The fixture's word log: (unix ms, word, line cleared first).
+fn read_words(path: &Path) -> Vec<(i64, String, bool)> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| l.strip_prefix("change ").and_then(|t| t.trim().parse().ok()))
+        .filter_map(|l| {
+            let mut it = l.strip_prefix("change ")?.split_whitespace();
+            let ms = it.next()?.parse().ok()?;
+            Some((ms, it.next().unwrap_or("").to_string(), it.next() == Some("1")))
+        })
         .collect()
 }
 
@@ -708,6 +996,32 @@ mod tests {
 
     fn s(kind: &'static str, verdict: &str, real: bool, ms: u64) -> Sample {
         Sample { kind, verdict: verdict.into(), real_change: real, prior_change: false, check_ms: ms, added_ms: ms / 10 }
+    }
+
+    #[test]
+    fn ab_answers_are_read_and_scored() {
+        let w = answer_words("Bravo, charlie. (and 'foo')");
+        assert_eq!(w.into_iter().collect::<Vec<_>>(), vec!["bravo".to_string(), "charlie".to_string()]);
+        assert_eq!(answer_clock("It shows 20:47:48 now"), Some(20 * 3600 + 47 * 60 + 48));
+        assert_eq!(answer_clock("25:00:00"), None);
+        assert_eq!(answer_clock("no time"), None);
+        assert_eq!(p50_p90(&[5, 1, 4, 2, 3, 6, 7, 8, 9, 10]), (Some(5), Some(9)));
+        assert_eq!(p50_p90(&[]), (None, None));
+        let arms = ab_arms("shots,video16").unwrap();
+        assert_eq!((arms[0].vision.mode, arms[1].vision.max_frames), (lh_agent::motion::Vision::Screenshots, 16));
+        assert!(ab_arms("shots,gif").is_err());
+    }
+
+    #[test]
+    fn the_fixture_word_log_is_read_with_and_without_words() {
+        let dir = std::env::temp_dir().join("lh-probe-words");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.log");
+        std::fs::write(&p, "change 100 alpha 0\nchange 200 bravo 1\nchange 300\n").unwrap();
+        assert_eq!(read_words(&p), vec![(100, "alpha".into(), false), (200, "bravo".into(), true), (300, String::new(), false)]);
+        assert_eq!(read_changes(&p), vec![100, 200, 300]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

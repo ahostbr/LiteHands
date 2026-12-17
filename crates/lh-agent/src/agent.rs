@@ -44,7 +44,10 @@ use serde_json::json;
 
 use crate::toolset::{self, Screen};
 use crate::controls::{self, Listed};
-use crate::motion::{self, Motion};
+use crate::motion::{self, Motion, Vision, VisionSettings};
+
+/// Frames the server samples from a clip unless the settings say otherwise.
+pub const DEFAULT_CLIP_FRAMES: u32 = 30;
 use crate::verify::{Probe, Verifier};
 
 /// One monitor's screenshot as the model is sent it.
@@ -247,6 +250,17 @@ Never invent coordinates you have not seen. End the task by answering in plain t
 struct Media {
     streaming: bool,
     video: Result<(), String>,
+    /// The most frames the server samples from one clip.
+    max_frames: u32,
+}
+
+/// One model turn's clock, in ms from its request.
+#[derive(Default)]
+struct TurnTiming {
+    first_event_ms: Option<u64>,
+    turn_ms: u64,
+    /// Spent running tools while the turn streamed.
+    tools_ms: u64,
 }
 
 pub struct AgentLoop {
@@ -268,6 +282,8 @@ pub struct AgentLoop {
     /// and each turn gets a clip of every monitor that changed. Without it
     /// every picture is a screenshot.
     motion: Option<Arc<dyn Motion>>,
+    /// Video or screenshots (Ryan's toggle), read at each task's start.
+    vision: Arc<std::sync::Mutex<VisionSettings>>,
     /// Where each backend's requests go when that is off this machine, for
     /// the `cloud/call` lines: (primary, escalation).
     cloud: (Option<String>, Option<String>),
@@ -305,8 +321,16 @@ impl AgentLoop {
             screens: None,
             probe: None,
             motion: None,
+            vision: Arc::new(std::sync::Mutex::new(VisionSettings { mode: Vision::Video, max_frames: DEFAULT_CLIP_FRAMES })),
             cloud: (None, None),
         })
+    }
+
+    /// Share the app's vision setting (video or screenshots), so a toggle
+    /// takes effect at the next task without a new loop.
+    pub fn with_vision(mut self, vision: Arc<std::sync::Mutex<VisionSettings>>) -> Self {
+        self.vision = vision;
+        self
     }
 
     /// Stream every monitor while a task runs, and send each turn a clip of
@@ -416,7 +440,7 @@ impl AgentLoop {
             task_id,
             Stage::Perceive,
             "turn_media",
-            json!({ "turn": 0, "mode": "image", "source": if media.streaming { "stream" } else { "screenshot" },
+            json!({ "turn": 0, "at_ms": lh_log::unix_now_millis(), "mode": "image", "source": if media.streaming { "stream" } else { "screenshot" },
                     "monitors": first_shots.len(), "note": "first look: no motion yet",
                     "video_off": media.video.as_ref().err() }),
         );
@@ -499,7 +523,8 @@ impl AgentLoop {
                     early.push((call, result));
                 }
             };
-            let (events, halted) = self.drain_turn(backend, req, turn_id, &mut run_whole);
+            let mut timing = TurnTiming::default();
+            let (events, halted) = self.drain_turn(backend, req, turn_id, &mut run_whole, &mut timing);
             if halted {
                 return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
             }
@@ -507,6 +532,7 @@ impl AgentLoop {
             let mut text = String::new();
             let mut calls: BTreeMap<usize, (Option<String>, Option<String>, String)> = BTreeMap::new();
             let mut stop: Option<StopReason> = None;
+            let mut usage = None;
             for ev in events {
                 match ev {
                     Event::TextDelta { text: t } => text.push_str(&t),
@@ -521,7 +547,10 @@ impl AgentLoop {
                         }
                         entry.2.push_str(&d.arguments_delta);
                     }
-                    Event::TurnEnd { stop_reason, .. } => stop = Some(stop_reason),
+                    Event::TurnEnd { stop_reason, usage: u } => {
+                        stop = Some(stop_reason);
+                        usage = u;
+                    }
                     Event::Error { message } => {
                         return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Failed { reason: message }));
                     }
@@ -542,6 +571,14 @@ impl AgentLoop {
                     "stop_reason": format!("{stop_reason:?}"),
                     "text": text,
                     "tool_calls": calls.len(),
+                    // The request to its first streamed event (prefill and
+                    // queue), to its end, and the end less the tools that ran
+                    // while it streamed: what the model itself took.
+                    "first_token_ms": timing.first_event_ms,
+                    "turn_ms": timing.turn_ms,
+                    "model_ms": timing.turn_ms.saturating_sub(timing.tools_ms),
+                    "prompt_tokens": usage.as_ref().map(|u| u.prompt_tokens),
+                    "completion_tokens": usage.as_ref().map(|u| u.completion_tokens),
                 }),
             );
 
@@ -599,9 +636,10 @@ impl AgentLoop {
                     } else {
                         Duration::ZERO
                     };
-                    if let Some(fresh) = self.fresh_screens(task_id, settle, media.streaming) {
+                    if let Some((fresh, look_ms)) = self.fresh_screens(task_id, settle, media.streaming) {
                         if !fresh.is_empty() {
                             let look_from = std::mem::replace(&mut last_look, Instant::now());
+                            let look_at_ms = lh_log::unix_now_millis();
                             let mut parts = vec![ContentPart::Text {
                                 text: "The screens after your last tools:".to_string(),
                             }];
@@ -609,15 +647,17 @@ impl AgentLoop {
                             let mut clips: Vec<serde_json::Value> = Vec::new();
                             let mut clip_of = |shot: &Shot| -> Vec<ContentPart> {
                                 let (Ok(()), Some(m)) = (&media.video, &self.motion) else { return Vec::new() };
+                                let began = Instant::now();
                                 // The clip goes inline; its file is deleted once read.
                                 match m.clip(task_id, &shot.monitor, look_from).and_then(|c| {
-                                    let parts = motion::clip_parts(&c);
+                                    let parts = motion::clip_parts(&c, media.max_frames);
                                     let _ = std::fs::remove_file(&c.path);
                                     parts.map(|p| (c, p))
                                 }) {
                                     Ok((c, p)) => {
                                         clips.push(json!({ "monitor": c.monitor, "seconds": c.seconds, "frames": c.frames,
-                                                           "distinct": c.distinct, "bytes": c.bytes, "encode_ms": c.encode_ms }));
+                                                           "distinct": c.distinct, "bytes": c.bytes, "encode_ms": c.encode_ms,
+                                                           "clip_ms": began.elapsed().as_millis() as u64, "max_frames": media.max_frames }));
                                         p.into()
                                     }
                                     Err(e) => {
@@ -632,9 +672,9 @@ impl AgentLoop {
                                 task_id,
                                 Stage::Perceive,
                                 "turn_media",
-                                json!({ "turn": rounds, "mode": if videos > 0 { "video" } else { "image" },
+                                json!({ "turn": rounds, "at_ms": look_at_ms, "mode": if videos > 0 { "video" } else { "image" },
                                         "source": if media.streaming { "stream" } else { "screenshot" },
-                                        "monitors": fresh.len(), "clips": clips,
+                                        "monitors": fresh.len(), "clips": clips, "look_ms": look_ms,
                                         "video_off": media.video.as_ref().err() }),
                             );
                             parts.extend(shots);
@@ -732,8 +772,9 @@ impl AgentLoop {
 
     /// Start the task's stream and decide whether its turns carry video.
     fn begin_media(&self, task_id: &str) -> Media {
+        let vision = *self.vision.lock().unwrap();
         let Some(m) = &self.motion else {
-            return Media { streaming: false, video: Err("no stream on this desktop".into()) };
+            return Media { streaming: false, video: Err("no stream on this desktop".into()), max_frames: vision.max_frames };
         };
         let streaming = match m.begin(task_id) {
             Ok(()) => true,
@@ -743,6 +784,11 @@ impl AgentLoop {
             }
         };
         let (backend, _) = self.turn_backend();
+        if vision.mode == Vision::Screenshots {
+            // The user's choice, not a failure: no "video OFF" line.
+            let _ = self.log.emit_task(task_id, Stage::Perceive, "vision", json!({ "mode": "screenshots", "streaming": streaming }));
+            return Media { streaming, video: Err("the vision setting is screenshots".into()), max_frames: vision.max_frames };
+        }
         let video = if !streaming {
             Err("no stream: the task works from screenshots".into())
         } else if !backend.capabilities().video {
@@ -751,16 +797,21 @@ impl AgentLoop {
             m.clips_ready()
         };
         let _ = match &video {
-            Ok(()) => self.log.emit_task(task_id, Stage::Perceive, "video_on", json!({ "backend": backend.name() })),
+            Ok(()) => self.log.emit_task(
+                task_id,
+                Stage::Perceive,
+                "video_on",
+                json!({ "backend": backend.name(), "max_frames": vision.max_frames }),
+            ),
             Err(reason) => self.log.emit_task(task_id, Stage::Perceive, "video_off", json!({ "reason": reason })),
         };
-        Media { streaming, video }
+        Media { streaming, video, max_frames: vision.max_frames }
     }
 
     /// New pictures after a round, once the screen has settled for
     /// `settle`: the stream's latest frames while the task streams, else
     /// screenshots. `None` when there is no capture or a halt came first.
-    fn fresh_screens(&self, task_id: &str, settle: Duration, streaming: bool) -> Option<Vec<Shot>> {
+    fn fresh_screens(&self, task_id: &str, settle: Duration, streaming: bool) -> Option<(Vec<Shot>, u64)> {
         let deadline = std::time::Instant::now() + settle;
         while std::time::Instant::now() < deadline {
             if self.safety.is_halted() {
@@ -768,9 +819,12 @@ impl AgentLoop {
             }
             std::thread::sleep(HALT_POLL);
         }
+        // The look itself: pictures (and their JPEGs), not the settle.
+        let began = Instant::now();
+        let ms = |b: Instant| b.elapsed().as_millis() as u64;
         if let (true, Some(m)) = (streaming, &self.motion) {
             match m.shots() {
-                Ok(shots) => return Some(shots),
+                Ok(shots) => return Some((shots, ms(began))),
                 Err(e) => {
                     let _ = self.log.emit_task(task_id, Stage::Perceive, "capture_error", json!({ "error": e, "source": "stream" }));
                 }
@@ -778,7 +832,7 @@ impl AgentLoop {
         }
         let screens = self.screens.as_ref()?;
         match screens() {
-            Ok(shots) => Some(shots),
+            Ok(shots) => Some((shots, ms(began))),
             Err(e) => {
                 let _ = self.log.emit_task(task_id, Stage::Perceive, "capture_error", json!({ "error": e }));
                 None
@@ -801,8 +855,10 @@ impl AgentLoop {
         req: ChatRequest,
         turn_id: TurnId,
         on_event: &mut dyn FnMut(&Event),
+        timing: &mut TurnTiming,
     ) -> (Vec<Event>, bool) {
         self.runtime.block_on(async {
+            let began = Instant::now();
             let mut stream = backend.stream_chat(req);
             let mut events = Vec::new();
             loop {
@@ -817,8 +873,11 @@ impl AgentLoop {
                     Err(_) => {} // nothing yet: look at the halt flag again
                     Ok(None) => break,
                     Ok(Some(ev)) => {
+                        timing.first_event_ms.get_or_insert(began.elapsed().as_millis() as u64);
                         let terminal = matches!(ev, Event::TurnEnd { .. } | Event::Error { .. });
+                        let in_tools = Instant::now();
                         on_event(&ev);
+                        timing.tools_ms += in_tools.elapsed().as_millis() as u64;
                         events.push(ev);
                         if terminal {
                             break;
@@ -826,6 +885,7 @@ impl AgentLoop {
                     }
                 }
             }
+            timing.turn_ms = began.elapsed().as_millis() as u64;
             (events, self.safety.is_halted())
         })
     }

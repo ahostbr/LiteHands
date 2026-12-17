@@ -12,6 +12,8 @@ export interface Modes {
   act: string;
   backend: string;
   hard_step_claude: boolean;
+  /** "video" | "screenshots": what a task's turns carry of each changed monitor. */
+  vision: string;
 }
 
 /** An action waiting for a yes (Confirm mode). */

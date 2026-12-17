@@ -46,6 +46,13 @@ pub struct ModeSnapshot {
     pub backend: String,
     /// T5.2 hard-step switch.
     pub hard_step_claude: bool,
+    /// "video" | "screenshots" (motion::Vision): what a task's turns carry.
+    #[serde(default = "video")]
+    pub vision: String,
+}
+
+fn video() -> String {
+    "video".into()
 }
 
 /// Applies a mode change from a JSON body ({"listen"?, "act"?, "backend"?,
@@ -743,6 +750,7 @@ mod tests {
             act: "auto".into(),
             backend: "basalt".into(),
             hard_step_claude: false,
+            vision: "video".into(),
         }));
         let modes2 = modes.clone();
         let setter: ModeSetter = Arc::new(move |body| {
@@ -775,6 +783,7 @@ mod tests {
                 act: "auto".into(),
                 backend: "basalt".into(),
                 hard_step_claude: false,
+                vision: "video".into(),
             }),
             Some(setter),
             Some(Arc::new(FakeFrames)),
