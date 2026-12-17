@@ -174,6 +174,7 @@ pub fn open_target(target: &str) -> Result<String, String> {
         "site" => SITE.to_string(),
         "docs" => DOCS.to_string(),
         "github" => GITHUB.to_string(),
+        "litetui" => crate::litetui::INSTALL_URL.to_string(),
         "notices" | "license" => {
             let file = if target == "notices" { "THIRD-PARTY-NOTICES.txt" } else { "LICENSE.txt" };
             let path = exe_dir.map(|d| d.join(file)).filter(|p| p.is_file());
@@ -240,7 +241,7 @@ pub fn update_from_manifest(manifest: &Value, current: &str) -> Result<Value, St
 
 /// GET /theme, POST /theme, GET|POST /theme/image/<key>,
 /// POST /theme/image/<key>/reset, POST /theme/reset, GET /about,
-/// POST /open, GET /update.
+/// POST /open, GET /update, GET|POST /litetui.
 pub fn routes(rt: std::sync::Arc<crate::runtime::Runtime>) -> lh_agent::control::ExtraRoutes {
     use lh_agent::control::Reply;
     std::sync::Arc::new(move |method: &str, path: &str, body: &[u8]| {
@@ -290,6 +291,11 @@ pub fn routes(rt: std::sync::Arc<crate::runtime::Runtime>) -> lh_agent::control:
                     Err(e) => bad(e),
                 }
             }
+            ("GET", "/litetui") => ok(crate::litetui::status_json(&rt.settings.lock().unwrap().litetui)),
+            ("POST", "/litetui") => match serde_json::from_slice::<Value>(body).map_err(|e| e.to_string()).and_then(|p| rt.set_litetui(&p)) {
+                Ok(s) => ok(crate::litetui::status_json(&s)),
+                Err(e) => bad(e),
+            },
             ("GET", "/update") => match check_update() {
                 Ok(v) => ok(v),
                 Err(e) => Reply::json(502, &json!({ "ok": false, "error": e })),

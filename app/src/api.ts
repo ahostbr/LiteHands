@@ -214,6 +214,34 @@ export async function openTarget(target: string): Promise<{ ok: boolean; error?:
   return answer(r);
 }
 
+/** GET /litetui: LiteTUI does the tool calls; is it installed? */
+export interface LiteTuiStatus {
+  found: boolean;
+  path: string | null;
+  enabled: boolean;
+  when_missing: "screen" | "refuse";
+  agent: string;
+  conversation: string | null;
+  install_command: string;
+  install_url: string;
+  recommended_model: string;
+  ok?: boolean;
+  error?: string;
+}
+
+export async function getLiteTui(): Promise<LiteTuiStatus> {
+  return json<LiteTuiStatus>(await fetch(`${API}/litetui`, { headers: headers() }));
+}
+
+export async function postLiteTui(patch: { enabled?: boolean; when_missing?: string; path?: string | null }): Promise<LiteTuiStatus> {
+  const r = await fetch(`${API}/litetui`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return answer<LiteTuiStatus>(r);
+}
+
 export async function checkUpdate(): Promise<UpdateCheck> {
   return answer<UpdateCheck>(await fetch(`${API}/update`, { headers: headers() }));
 }

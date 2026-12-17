@@ -17,6 +17,29 @@ clips; `THIRD-PARTY-NOTICES.txt` lists every bundled component and its
 licence. LiteHands needs Basalt (or another OpenAI-compatible server) with a
 vision model loaded, and for voice a whisper.cpp server on `127.0.0.1:8080`.
 
+### LiteTUI does the tool calls
+
+Install [LiteTUI](https://litesuite.dev/apps/litetui) as well
+(`pip install litetui`). LiteHands sends every task to its own agent in
+LiteTUI first, named `LiteHands`, and LiteTUI's tools do the work: files, the
+shell, the web and MCP. LiteHands only works the mouse and keyboard for what
+has to happen on the screen, when the agent's reply ends in a
+`LITEHANDS_SCREEN: <step>` line or LiteTUI fails.
+
+- **Any model.** The agent uses whatever model you run in LiteTUI; LiteHands
+  names none. We recommend **Qwen 4**. To change the agent's model, run
+  `litetui --agent LiteHands` and pick one with `/model`.
+- **One conversation.** The agent keeps one conversation across tasks and
+  restarts (its id is saved as `litetui.conversation` in settings), with
+  LiteTUI's own memory files and compaction.
+- **Not installed?** LiteHands says so in a banner with the install link and
+  never installs it for you. Settings > LiteTUI picks what a task does then:
+  the whole task on the screen (the default) or a refusal.
+- **Act mode.** Auto runs LiteTUI's tools without asking (`autonomous`);
+  Confirm asks first (`strict`), and each approval waits for the same yes as a
+  screen action.
+- A headless LiteTUI child never starts a model engine.
+
 ### Building the installer
 
 ```

@@ -293,6 +293,52 @@ footer {
   font-size: 11px;
   white-space: nowrap;
 }
+/* -- LiteTUI missing: it does the tool calls; we say so and link it -- */
+
+#litetui-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+#litetui-banner[hidden] {
+  display: none;
+}
+
+#litetui-banner span {
+  flex: 1;
+}
+
+#litetui-banner code,
+.litetui-missing code {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  color: var(--text);
+  font-family: Consolas, monospace;
+  white-space: nowrap;
+}
+
+.theme-row input.path,
+.theme-row select {
+  min-width: 280px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+}
+
+.theme-row input.path {
+  font-family: Consolas, monospace;
+}
+
 /* -- confirm bar: the action waiting for a yes (amber, like its overlay ring) -- */
 
 #confirm-bar {

@@ -9,7 +9,9 @@ import {
   Pending,
   State,
   fetchFrame,
+  getLiteTui,
   getState,
+  openTarget,
   openEvents,
   postConfirm,
   postHalt,
@@ -154,6 +156,9 @@ function onEntry(e: LogEntry): void {
       renderStatus(false);
       actionLine(`resumed (${String(e.data["source"] ?? "")})`, "dim");
       break;
+    case "litetui_missing":
+      void refreshLiteTui();
+      break;
     case "task_rejected":
       actionLine(`task refused: ${String(e.data["error"] ?? "")}`, "err");
       break;
@@ -178,12 +183,28 @@ function onEntry(e: LogEntry): void {
       break;
   }
   // The action log is the act stage plus the model's tool calls.
-  if (e.stage === "act" || e.event === "tool_call") {
+  if (e.stage === "act" || e.event === "tool_call" || e.event.startsWith("litetui_")) {
     const bits = Object.entries(e.data ?? {})
       .filter(([k]) => k !== "task_id")
       .map(([k, v]) => (typeof v === "object" ? `${k}:${JSON.stringify(v)}` : `${k}=${v}`))
       .join(" ");
     actionLine(`${e.stage}/${e.event} ${bits}`.trim(), e.event.startsWith("error") ? "err" : "");
+  }
+}
+
+// -- LiteTUI (it does the tool calls) ---------------------------------------------
+
+const liteTuiBanner = $<HTMLElement>("litetui-banner");
+$<HTMLButtonElement>("litetui-get").addEventListener("click", () => void openTarget("litetui"));
+
+/** Not installed: say so and link the install. LiteHands never installs it. */
+async function refreshLiteTui(): Promise<void> {
+  try {
+    const s = await getLiteTui();
+    liteTuiBanner.hidden = s.found || !s.enabled;
+    $<HTMLElement>("litetui-install").textContent = s.install_command;
+  } catch {
+    // An older app without the route: no banner.
   }
 }
 
@@ -372,6 +393,7 @@ bubble(
 );
 void (async () => {
   await refreshState();
+  void refreshLiteTui();
   connectEvents();
   // Poll state (cheap) to notice restarts; frames at the capture cadence.
   window.setInterval(() => void refreshState(), 5000);

@@ -37,11 +37,17 @@
       <label class="hard-step"><input type="checkbox" id="hard-step"> hard step &#8594; Claude</label>
     </div>
     <div class="strip-group right">
-      <button id="settings-btn" class="toggle" type="button" title="Settings: theme and about">Settings</button>
+      <button id="settings-btn" class="toggle" type="button" title="Settings: LiteTUI, theme and about">Settings</button>
       <span id="status-dot" class="dot off" title="control API connection"></span>
       <button id="halt-btn" class="danger" type="button">Halt</button>
     </div>
   </header>
+
+  <div id="litetui-banner" hidden>
+    <span>LiteTUI is not installed. LiteHands uses it for tool calls (files, shell, web) and works the screen only when it must; without it, every task is done on the screen.</span>
+    <code id="litetui-install"></code>
+    <button id="litetui-get" class="link" type="button">Get LiteTUI</button>
+  </div>
 
   <div id="confirm-bar" hidden>
     <span class="confirm-label">Waiting for your yes:</span>

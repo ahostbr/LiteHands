@@ -11,10 +11,13 @@ import {
   About,
   Theme,
   ThemeImage,
+  LiteTuiStatus,
   checkUpdate,
   getAbout,
+  getLiteTui,
   getTheme,
   openTarget,
+  postLiteTui,
   postTheme,
   resetTheme,
   resetThemeImage,
@@ -82,20 +85,100 @@ async function imageUrl(key: string): Promise<string> {
 
 export function openSettings(): void {
   const content = el("div", { class: "settings-content" });
-  const themeNav = el("button", { class: "settings-nav-item on", type: "button" }, "Theme");
+  const liteTuiNav = el("button", { class: "settings-nav-item on", type: "button" }, "LiteTUI");
+  const themeNav = el("button", { class: "settings-nav-item", type: "button" }, "Theme");
   const aboutNav = el("button", { class: "settings-nav-item", type: "button" }, "About");
   aboutNav.addEventListener("click", () => void openAbout());
+  const show = (nav: HTMLElement, render: (c: HTMLElement) => Promise<void>): void => {
+    for (const n of [liteTuiNav, themeNav]) n.classList.toggle("on", n === nav);
+    void render(content);
+  };
+  liteTuiNav.addEventListener("click", () => show(liteTuiNav, renderLiteTui));
+  themeNav.addEventListener("click", () => show(themeNav, renderTheme));
   const closeBtn = el("button", { class: "dialog-close", type: "button", "aria-label": "Close" }, "×");
   closeBtn.addEventListener("click", close);
   const panel = el(
     "div",
     { class: "settings-panel", role: "dialog", "aria-modal": "true" },
-    el("nav", { class: "settings-nav" }, el("div", { class: "settings-title" }, "Settings"), themeNav, el("div", { class: "spacer" }), aboutNav),
+    el("nav", { class: "settings-nav" }, el("div", { class: "settings-title" }, "Settings"), liteTuiNav, themeNav, el("div", { class: "spacer" }), aboutNav),
     content,
     closeBtn,
   );
   open(panel);
-  void renderTheme(content);
+  void renderLiteTui(content);
+}
+
+// -- Settings: LiteTUI (it does the tool calls) ------------------------------------
+
+async function renderLiteTui(content: HTMLElement): Promise<void> {
+  content.replaceChildren(el("div", { class: "dim" }, "Checking for LiteTUI…"));
+  let s: LiteTuiStatus;
+  try {
+    s = await getLiteTui();
+  } catch (e) {
+    content.replaceChildren(el("div", { class: "err" }, `LiteTUI's status could not be read: ${String(e)}`));
+    return;
+  }
+  const status = el("div", { class: "theme-status dim" });
+  const save = async (patch: { enabled?: boolean; when_missing?: string; path?: string | null }): Promise<void> => {
+    try {
+      const r = await postLiteTui(patch);
+      if (r.ok === false) status.textContent = `Not saved: ${r.error ?? ""}`;
+      else await renderLiteTui(content);
+    } catch (e) {
+      status.textContent = `Not saved: ${String(e)}`;
+    }
+  };
+
+  const get = el("button", { type: "button", class: "link" }, "↗ litesuite.dev/apps/litetui");
+  get.addEventListener("click", () => void openTarget("litetui"));
+  const found = s.found
+    ? el("p", {}, "Installed: ", el("code", {}, s.path ?? ""))
+    : el(
+        "div",
+        { class: "litetui-missing" },
+        el("p", {}, "LiteTUI is not installed. LiteHands does not install it for you. Install it with:"),
+        el("code", {}, s.install_command),
+        el("div", {}, get),
+      );
+
+  const enabled = el("input", { type: "checkbox" });
+  enabled.checked = s.enabled;
+  enabled.addEventListener("change", () => void save({ enabled: enabled.checked }));
+
+  const missing = el(
+    "select",
+    {},
+    el("option", { value: "screen" }, "Do the whole task on the screen"),
+    el("option", { value: "refuse" }, "Refuse the task and say LiteTUI is missing"),
+  );
+  missing.value = s.when_missing;
+  missing.addEventListener("change", () => void save({ when_missing: missing.value }));
+
+  const path = el("input", { type: "text", class: "path", value: "", placeholder: s.path ?? "litetui on PATH (not found)", spellcheck: "false", title: "Leave empty to use litetui from PATH" });
+  path.addEventListener("change", () => void save({ path: path.value.trim() || null }));
+
+  content.replaceChildren(
+    el("h2", {}, "LiteTUI"),
+    el(
+      "p",
+      { class: "dim" },
+      `LiteHands sends every task to its own agent in LiteTUI first ("${s.agent}"), which uses LiteTUI's tools: files, the shell, the web and MCP. LiteHands only works the mouse and keyboard for what has to be done on the screen. The agent keeps one conversation with its own memory and compacts it like any LiteTUI conversation.`,
+    ),
+    found,
+    el("h3", {}, "Model"),
+    el(
+      "p",
+      {},
+      `Any model you run in LiteTUI works; nothing in LiteHands names one. The agent starts with the model LiteTUI has selected. We recommend ${s.recommended_model}. To change the agent's model, run "litetui --agent ${s.agent}" and pick one with /model.`,
+    ),
+    el("h3", {}, "Options"),
+    el("div", { class: "theme-row" }, el("label", {}, "Send tasks to LiteTUI first"), enabled),
+    el("div", { class: "theme-row" }, el("label", {}, "When LiteTUI is not installed"), missing),
+    el("div", { class: "theme-row" }, el("label", {}, "LiteTUI program"), path),
+    s.conversation ? el("p", { class: "dim small" }, `Conversation: ${s.conversation}`) : "",
+    status,
+  );
 }
 
 async function renderTheme(content: HTMLElement): Promise<void> {

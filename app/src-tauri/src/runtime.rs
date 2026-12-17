@@ -71,6 +71,9 @@ pub struct AppSettings {
     /// default); the user's own overlay images live beside this file.
     #[serde(default)]
     pub theme: crate::theme::ThemeSettings,
+    /// Tasks go to LiteTUI's tools first; the screen loop is the last resort.
+    #[serde(default)]
+    pub litetui: crate::litetui::LiteTuiSettings,
 }
 
 fn default_vision() -> String {
@@ -103,6 +106,7 @@ impl Default for AppSettings {
             vision: default_vision(),
             video_max_frames: default_video_max_frames(),
             theme: crate::theme::ThemeSettings::default(),
+            litetui: crate::litetui::LiteTuiSettings::default(),
         }
     }
 }
@@ -668,6 +672,8 @@ pub struct Runtime {
     lane: Mutex<lh_agent::lane::Lane>,
     /// The overlay window, once open: theme changes go to it.
     overlay: Mutex<Option<Arc<lh_act::overlay::OverlaySurface>>>,
+    /// The LiteHands agent in LiteTUI: tools first.
+    pub litetui: Arc<crate::litetui::LiteTui>,
 }
 
 impl Runtime {
@@ -717,6 +723,8 @@ impl Runtime {
         let vision = Arc::new(Mutex::new(vision_of(&settings)));
         let loop_ = build_loop(&settings, &runner, &tools, &safety, &log, &busy, &stream, &vision)?;
         let settings = Arc::new(Mutex::new(settings));
+        let litetui_dir = settings_path.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+        let litetui = crate::litetui::LiteTui::new(log.clone(), safety.clone(), litetui_dir);
         Ok(Arc::new(Self {
             log,
             safety,
@@ -735,6 +743,7 @@ impl Runtime {
             speaker_tx: Mutex::new(None),
             lane: Mutex::new(lh_agent::lane::Lane::default()),
             overlay: Mutex::new(None),
+            litetui,
         }))
     }
 
@@ -921,20 +930,155 @@ impl Runtime {
         l.run_task(input)
     }
 
+    /// Run one task (0.1.1, Ryan via Sentinel a0a2a47f: "for all the calling
+    /// tools first, we just run it all through light TUI"): LiteTUI's agent
+    /// gets it first, and the screen loop only takes what LiteTUI hands over
+    /// (or what it failed at). Without LiteTUI, `litetui.when_missing` says
+    /// whether the screen loop runs it alone (the default) or it is refused.
+    pub fn run_task(&self, input: TaskInput) -> Result<TaskOutcome, String> {
+        let screen = self.loop_cell.read().unwrap().clone();
+        let (cfg, act) = {
+            let s = self.settings.lock().unwrap();
+            (s.litetui.clone(), s.act.clone())
+        };
+        if !cfg.enabled {
+            return screen.run_task(input);
+        }
+        let Some(exe) = crate::litetui::find(cfg.path.as_deref()) else {
+            let _ = self.log.emit_task(
+                &input.task_id,
+                Stage::Task,
+                "litetui_missing",
+                json!({
+                    "when_missing": cfg.when_missing,
+                    "install_command": crate::litetui::INSTALL_COMMAND,
+                    "install_url": crate::litetui::INSTALL_URL,
+                }),
+            );
+            if cfg.when_missing == "refuse" {
+                return Err(format!(
+                    "LiteTUI is not installed; LiteHands needs it for tool calls. Install it with `{}` ({}).",
+                    crate::litetui::INSTALL_COMMAND,
+                    crate::litetui::INSTALL_URL
+                ));
+            }
+            return screen.run_task(input);
+        };
+        self.run_litetui_first(&screen, crate::litetui::Launcher::of(exe), &cfg, &act, input)
+    }
+
+    /// [`Runtime::run_task`] with the launcher given (a test passes a fake).
+    pub fn run_litetui_first(
+        &self,
+        screen: &Arc<AgentLoop>,
+        launcher: crate::litetui::Launcher,
+        cfg: &crate::litetui::LiteTuiSettings,
+        act: &str,
+        input: TaskInput,
+    ) -> Result<TaskOutcome, String> {
+        use crate::litetui::Outcome;
+        // One task at a time (D10), LiteTUI's part included.
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("one task at a time (D10): a task is already running".to_string());
+        }
+        let task_id = input.task_id.clone();
+        let start_ms = lh_log::unix_now_millis();
+        let _ = self.log.emit_task(&task_id, Stage::Task, "litetui_start", json!({ "agent": crate::litetui::AGENT_NAME }));
+        let runner = self.runner.clone();
+        let out = self.litetui.run(
+            &launcher,
+            cfg.conversation.as_deref(),
+            &task_id,
+            &input.transcript,
+            crate::litetui::profile_for(act),
+            &|summary| runner.wait_for_confirm("litetui", summary),
+        );
+        self.keep_conversation(cfg);
+        self.busy.store(false, Ordering::SeqCst);
+        let end = |outcome: lh_log::Outcome, extra: Value| {
+            let mut data = json!({ "outcome": outcome.as_str(), "via": "litetui", "duration_ms": lh_log::unix_now_millis() - start_ms });
+            if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
+                d.extend(e.clone());
+            }
+            let _ = self.log.emit_task(&task_id, Stage::Task, lh_log::events::TASK_END, data);
+        };
+        match out {
+            Outcome::Done(text) => {
+                // The UI's reply bubble and the spoken reply, as the screen loop's.
+                let _ = self.log.emit_task(&task_id, Stage::Task, "turn_end", json!({ "text": text, "via": "litetui" }));
+                end(lh_log::Outcome::Pass, json!({ "text_chars": text.chars().count() }));
+                Ok(TaskOutcome::Completed { text })
+            }
+            Outcome::Halted => {
+                end(lh_log::Outcome::Halted, json!({}));
+                Ok(TaskOutcome::Halted)
+            }
+            Outcome::Screen { done, step } => {
+                let _ = self.log.emit_task(&task_id, Stage::Task, "litetui_handoff", json!({ "done": done, "step": step }));
+                let transcript = crate::litetui::screen_task(&input.transcript, &done, &step);
+                screen.run_task(TaskInput { transcript, ..input })
+            }
+            Outcome::Failed(reason) => {
+                // The screen loop is the last resort, and it still has the task.
+                let _ = self.log.emit_task(&task_id, Stage::Task, "litetui_failed", json!({ "reason": reason }));
+                screen.run_task(input)
+            }
+        }
+    }
+
+    /// Save the agent's conversation id when LiteTUI started a new one, so
+    /// the next task and the next launch resume it.
+    fn keep_conversation(&self, cfg: &crate::litetui::LiteTuiSettings) {
+        let Some(now) = self.litetui.conversation() else { return };
+        if cfg.conversation.as_deref() == Some(now.as_str()) {
+            return;
+        }
+        let snapshot = {
+            let mut s = self.settings.lock().unwrap();
+            s.litetui.conversation = Some(now);
+            s.clone()
+        };
+        if let Err(e) = snapshot.save(&self.settings_path) {
+            let _ = self.log.emit(Stage::Task, "settings_save_failed", json!({ "error": e }));
+        }
+    }
+
+    /// POST /litetui: `enabled`, `when_missing`, `path` (validated first).
+    pub fn set_litetui(&self, patch: &Value) -> Result<crate::litetui::LiteTuiSettings, String> {
+        let mut c = self.settings.lock().unwrap().litetui.clone();
+        if let Some(v) = patch.get("enabled").and_then(Value::as_bool) {
+            c.enabled = v;
+        }
+        if let Some(v) = patch.get("when_missing").and_then(Value::as_str) {
+            c.when_missing = v.to_string();
+        }
+        if let Some(v) = patch.get("path") {
+            c.path = v.as_str().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+        }
+        c.validate()?;
+        let snapshot = {
+            let mut s = self.settings.lock().unwrap();
+            s.litetui = c.clone();
+            s.clone()
+        };
+        snapshot.save(&self.settings_path)?;
+        Ok(c)
+    }
+
     /// Submit and run on a worker thread (D10: the loop itself enforces one
     /// task at a time; a second submission is refused by the loop and
     /// reported, not lost). Non-blocking: this is the control API's
     /// `/task` handler and the voice sink's path.
-    pub fn submit_spawn(&self, task_id: String, transcript: String, source: &str) {
+    pub fn submit_spawn(self: &Arc<Self>, task_id: String, transcript: String, source: &str) {
         let input = self.submit(&task_id, &transcript, source);
-        let l = self.loop_cell.read().unwrap().clone();
+        let rt = self.clone();
         let speaker_tx = self.speaker_tx.lock().unwrap().clone();
         let log = self.log.clone();
         let tid = task_id.clone();
         let tid_err = task_id.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("lh-task-{tid}"))
-            .spawn(move || match l.run_task(input) {
+            .spawn(move || match rt.run_task(input) {
                 Ok(TaskOutcome::Completed { text }) => {
                     if !text.is_empty() {
                         if let Some(tx) = speaker_tx {
@@ -1391,6 +1535,77 @@ mod tests {
     }
 
     /// /task used to say ok while halted; the task then never ran.
+    /// A runtime whose screen loop points at a closed port: a task that reaches
+    /// it fails at once, with no model server asked anything.
+    fn dead_server_rt(tag: &str, litetui: crate::litetui::LiteTuiSettings) -> (Arc<Runtime>, Arc<Log>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lh-app-rt-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("rt-test", &dir).unwrap());
+        let safety = Safety::new(log.clone(), Some("t-rt".into()));
+        let settings = AppSettings { base_url: Some("http://127.0.0.1:9".into()), litetui, ..AppSettings::default() };
+        let rt = Runtime::new(log.clone(), safety, settings, dir.join("settings.json")).expect("runtime builds offline");
+        (rt, log, dir)
+    }
+
+    fn lines_for<'a>(text: &'a str, task: &str) -> Vec<&'a str> {
+        let id = format!("\"task_id\":\"{task}\"");
+        text.lines().filter(|l| l.contains(&id)).collect()
+    }
+
+    /// Clause 5: LiteTUI first; the screen loop only takes what it hands over.
+    #[test]
+    fn litetui_goes_first_and_the_screen_loop_takes_only_the_handover() {
+        let (rt, log, dir) = dead_server_rt("litetui-first", Default::default());
+        let screen = rt.loop_cell.read().unwrap().clone();
+        let cfg = rt.settings.lock().unwrap().litetui.clone();
+        let fake = crate::litetui::fake_launcher;
+
+        let out = rt.run_litetui_first(&screen, fake(), &cfg, "auto", rt.submit("lt-1", "list my files", "test")).unwrap();
+        assert!(matches!(&out, TaskOutcome::Completed { text } if text.starts_with("done: list my files")), "{out:?}");
+        // The conversation is kept for the next task and the next launch.
+        assert_eq!(rt.settings.lock().unwrap().litetui.conversation.as_deref(), Some("convo-new"));
+        assert!(std::fs::read_to_string(&rt.settings_path).unwrap().contains("convo-new"));
+
+        let cfg = rt.settings.lock().unwrap().litetui.clone();
+        let out = rt.run_litetui_first(&screen, fake(), &cfg, "confirm", rt.submit("lt-2", "save it on screen", "test")).unwrap();
+        // The screen loop ran it (and failed on the closed port, asking nobody).
+        assert!(matches!(&out, TaskOutcome::Failed { .. }), "{out:?}");
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        let one = lines_for(&text, "lt-1").join("\n");
+        assert!(one.contains("\"via\":\"litetui\"") && one.contains("\"outcome\":\"pass\""), "{one}");
+        assert!(!one.contains("\"task_start\""), "the screen loop never started for lt-1: {one}");
+        let two = lines_for(&text, "lt-2").join("\n");
+        assert!(two.contains("\"litetui_handoff\"") && two.contains("click Save in the Paint window"), "{two}");
+        assert!(two.contains("\"task_start\""), "the screen loop took the handover: {two}");
+        assert!(!rt.loop_cell.read().unwrap().is_busy(), "busy is released");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clause 4 + Sentinel 0eefa313: no LiteTUI -> say so with the install;
+    /// the setting picks the screen loop (default) or a refusal. No install.
+    #[test]
+    fn without_litetui_the_setting_decides_and_the_install_is_named() {
+        if std::env::var_os("LITEHANDS_LITETUI").is_some() {
+            return; // an explicit launcher overrides the missing path
+        }
+        let missing = crate::litetui::LiteTuiSettings { path: Some("Z:\\nowhere\\litetui.exe".into()), ..Default::default() };
+        let (rt, log, dir) = dead_server_rt("litetui-missing", missing);
+        let out = rt.run_task(rt.submit("lm-1", "hello", "test")).unwrap();
+        assert!(matches!(out, TaskOutcome::Failed { .. }), "the screen loop ran it: {out:?}");
+        rt.set_litetui(&json!({ "when_missing": "refuse" })).unwrap();
+        let err = rt.run_task(rt.submit("lm-2", "hello", "test")).unwrap_err();
+        assert!(err.contains("pip install litetui") && err.contains("litesuite.dev/apps/litetui"), "{err}");
+        assert!(rt.set_litetui(&json!({ "when_missing": "sometimes" })).is_err());
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(text.matches("\"litetui_missing\"").count(), 2, "{text}");
+        assert!(lines_for(&text, "lm-2").iter().all(|l| !l.contains("\"task_start\"")), "refused: no screen task");
+        let saved = std::fs::read_to_string(&rt.settings_path).unwrap();
+        assert!(saved.contains("\"when_missing\": \"refuse\""), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_halted_runtime_refuses_tasks_and_asks_no_server() {
         let (rt, log, dir) = test_rt("halted");
