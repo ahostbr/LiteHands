@@ -12,7 +12,7 @@ export interface Modes {
   act: string;
   backend: string;
   hard_step_claude: boolean;
-  /** "video" | "screenshots": what a task's turns carry of each changed monitor. */
+  /** "auto" | "video" | "screenshots": what a task's turns carry of each changed monitor. */
   vision: string;
 }
 

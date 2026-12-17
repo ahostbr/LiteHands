@@ -37,6 +37,7 @@ const listenAlways = $<HTMLButtonElement>("listen-always");
 const listenPtt = $<HTMLButtonElement>("listen-ptt");
 const actAuto = $<HTMLButtonElement>("act-auto");
 const actConfirm = $<HTMLButtonElement>("act-confirm");
+const visionAuto = $<HTMLButtonElement>("vision-auto");
 const visionVideo = $<HTMLButtonElement>("vision-video");
 const visionShots = $<HTMLButtonElement>("vision-shots");
 const confirmBar = $<HTMLElement>("confirm-bar");
@@ -90,6 +91,7 @@ function renderModes(): void {
   listenPtt.classList.toggle("on", modes.listen === "ptt");
   actAuto.classList.toggle("on", modes.act === "auto");
   actConfirm.classList.toggle("on", modes.act === "confirm");
+  visionAuto.classList.toggle("on", modes.vision === "auto");
   visionVideo.classList.toggle("on", modes.vision === "video");
   visionShots.classList.toggle("on", modes.vision === "screenshots");
   if (backendSelect.value !== modes.backend) backendSelect.value = modes.backend;
@@ -331,6 +333,7 @@ listenAlways.addEventListener("click", () => void applyMode({ listen: "always" }
 listenPtt.addEventListener("click", () => void applyMode({ listen: "ptt" }));
 actAuto.addEventListener("click", () => void applyMode({ act: "auto" }));
 actConfirm.addEventListener("click", () => void applyMode({ act: "confirm" }));
+visionAuto.addEventListener("click", () => void applyMode({ vision: "auto" }));
 visionVideo.addEventListener("click", () => void applyMode({ vision: "video" }));
 visionShots.addEventListener("click", () => void applyMode({ vision: "screenshots" }));
 backendSelect.addEventListener("change", () => void applyMode({ backend: backendSelect.value }));

@@ -255,6 +255,8 @@ struct Media {
     video: Result<(), String>,
     /// The most frames the server samples from one clip.
     max_frames: u32,
+    /// Vision Auto: a clip only for a monitor that really moved.
+    auto: bool,
 }
 
 /// One model turn's clock, in ms from its request.
@@ -673,8 +675,16 @@ impl AgentLoop {
                             }];
                             let at = messages.len();
                             let mut clips: Vec<serde_json::Value> = Vec::new();
+                            let mut auto: Vec<serde_json::Value> = Vec::new();
                             let mut clip_of = |shot: &Shot| -> Vec<ContentPart> {
                                 let (Ok(()), Some(m)) = (&media.video, &self.motion) else { return Vec::new() };
+                                if media.auto {
+                                    let (want, why) = self.auto_wants_clip(shot, look_from);
+                                    auto.push(json!({ "monitor": shot.monitor.id, "chose": if want { "video" } else { "picture" }, "why": why }));
+                                    if !want {
+                                        return Vec::new();
+                                    }
+                                }
                                 let began = Instant::now();
                                 // The clip goes inline; its file is deleted once read.
                                 match m.clip(task_id, &shot.monitor, look_from).and_then(|c| {
@@ -703,6 +713,7 @@ impl AgentLoop {
                                 json!({ "turn": rounds, "at_ms": look_at_ms, "mode": if videos > 0 { "video" } else { "image" },
                                         "source": if media.streaming { "stream" } else { "screenshot" },
                                         "monitors": fresh.len(), "clips": clips, "look_ms": look_ms,
+                                        "auto": if media.auto { json!(auto) } else { serde_json::Value::Null },
                                         "video_off": media.video.as_ref().err() }),
                             );
                             parts.extend(shots);
@@ -801,8 +812,9 @@ impl AgentLoop {
     /// Start the task's stream and decide whether its turns carry video.
     fn begin_media(&self, task_id: &str, server_video: Option<bool>) -> Media {
         let vision = *self.vision.lock().unwrap();
+        let auto = vision.mode == Vision::Auto;
         let Some(m) = &self.motion else {
-            return Media { streaming: false, video: Err("no stream on this desktop".into()), max_frames: vision.max_frames };
+            return Media { streaming: false, video: Err("no stream on this desktop".into()), max_frames: vision.max_frames, auto };
         };
         let streaming = match m.begin(task_id) {
             Ok(()) => true,
@@ -815,8 +827,9 @@ impl AgentLoop {
         if vision.mode == Vision::Screenshots {
             // The user's choice, not a failure: no "video OFF" line.
             let _ = self.log.emit_task(task_id, Stage::Perceive, "vision", json!({ "mode": "screenshots", "streaming": streaming }));
-            return Media { streaming, video: Err("the vision setting is screenshots".into()), max_frames: vision.max_frames };
+            return Media { streaming, video: Err("the vision setting is screenshots".into()), max_frames: vision.max_frames, auto };
         }
+        let _ = self.log.emit_task(task_id, Stage::Perceive, "vision", json!({ "mode": vision.mode.as_str(), "streaming": streaming }));
         let video = if !streaming {
             Err("no stream: the task works from screenshots".into())
         } else if !backend.capabilities().video {
@@ -837,7 +850,18 @@ impl AgentLoop {
             }
             Err(reason) => self.video_off(task_id, reason),
         }
-        Media { streaming, video, max_frames: vision.max_frames }
+        Media { streaming, video, max_frames: vision.max_frames, auto }
+    }
+
+    /// Vision Auto, one monitor: the clip only when the stream's dirty
+    /// rectangles since `since` hold a real change (not a caret, not a
+    /// clock). `(clip?, why)`. With no change log the clip is sent, as in Video.
+    fn auto_wants_clip(&self, shot: &Shot, since: Instant) -> (bool, String) {
+        let rects = self.probe.as_ref().and_then(|p| p.changes_since(&shot.monitor, shot.w, shot.h, since));
+        match rects {
+            Some(r) => change::real_motion(&r, since.elapsed().as_secs_f64()),
+            None => (true, "no change log for this monitor: the clip, as in Video".into()),
+        }
     }
 
     /// Video is off for this task although the setting asks for it: never

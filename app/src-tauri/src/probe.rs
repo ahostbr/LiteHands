@@ -569,7 +569,9 @@ pub fn ab_arms(names: &str) -> Result<Vec<Arm>, String> {
                 "video8" => ("video8", Vision::Video, 8),
                 "video16" => ("video16", Vision::Video, 16),
                 "video30" => ("video30", Vision::Video, 30),
-                other => return Err(format!("unknown arm {other:?} (nostream, shots, video8, video16, video30)")),
+                // Sentinel becb7072: Auto against shots and video8.
+                "auto" => ("auto", Vision::Auto, 8),
+                other => return Err(format!("unknown arm {other:?} (nostream, shots, video8, video16, video30, auto)")),
             };
             Ok(Arm { name, vision: VisionSettings { mode, max_frames }, stream: name != "nostream" })
         })

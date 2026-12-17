@@ -1062,6 +1062,67 @@ fn a_backend_without_video_gets_pictures_and_the_reason_is_logged() {
     h.cleanup();
 }
 
+/// A desktop whose change log holds a ticking clock, plus (with `word`) a
+/// word that appeared once.
+struct AutoDesktop {
+    word: bool,
+}
+
+impl lh_agent::verify::Probe for AutoDesktop {
+    fn gray(&self, _m: &Monitor, w: u32, h: u32) -> Result<lh_act::lh_perceive::change::Gray, String> {
+        Ok(lh_act::lh_perceive::change::Gray { w, h, px: vec![200u8; (w * h) as usize] })
+    }
+    fn caret(&self) -> Option<lh_agent::verify::Area> {
+        None
+    }
+    fn foreground(&self) -> Option<lh_agent::verify::Area> {
+        None
+    }
+    fn changes_since(&self, _m: &Monitor, _w: u32, _h: u32, _t: Instant) -> Option<Vec<lh_act::lh_perceive::change::Rect>> {
+        let r = |x0, y0, x1, y1| lh_act::lh_perceive::change::Rect { x0, y0, x1, y1 };
+        let clock = r(60, 2, 90, 12);
+        let mut v = vec![clock; 40]; // 40 ticks: volatile however long the turn took
+        if self.word {
+            v.push(r(5, 40, 60, 52));
+        }
+        Some(v)
+    }
+}
+
+/// Ryan via Sentinel becb7072: Auto sends the clip only when the screen
+/// really moved since the last look (a ticking clock is not motion), else
+/// the picture alone, and logs which it chose and why.
+#[test]
+fn auto_vision_sends_a_clip_for_real_motion_and_a_picture_for_a_ticking_clock() {
+    use lh_agent::motion::{Vision, VisionSettings};
+    for (word, want) in [(false, vec!["text", "text", "image"]), (true, vec!["text", "text", "text", "video", "image"])] {
+        let primary = ScriptedBackend::new(
+            "primary",
+            vec![
+                vec![tool_call(0, "c1", "point", r#"{"monitor": 0, "x": 10, "y": 20}"#), turn_end(StopReason::ToolUse)],
+                vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
+            ],
+        );
+        let received = primary.received.clone();
+        let tag = if word { "auto-word" } else { "auto-clock" };
+        let motion = FakeMotion::new(tag);
+        let m = motion.clone();
+        let vision = Arc::new(Mutex::new(VisionSettings { mode: Vision::Auto, max_frames: 8 }));
+        let h = harness_with(tag, primary, Mode::Auto, |l| {
+            l.with_motion(m).with_probe(Arc::new(AutoDesktop { word })).with_vision(vision)
+        });
+        assert_eq!(h.loop_.run_task(h.input("watch")).unwrap(), TaskOutcome::Completed { text: "done".into() });
+        let reqs = received.lock().unwrap();
+        assert_eq!(kinds(reqs[1].messages.last().unwrap()), want, "word={word}");
+        let text = h.log_text();
+        let chose = if word { "\"chose\":\"video\"" } else { "\"chose\":\"picture\"" };
+        assert!(text.contains(chose) && text.contains("redrawn 3+ times"), "{text}");
+        let _ = std::fs::remove_dir_all(&motion.dir);
+        drop(reqs);
+        h.cleanup();
+    }
+}
+
 fn base64_of(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)

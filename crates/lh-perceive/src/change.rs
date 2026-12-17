@@ -269,6 +269,49 @@ impl Change {
     }
 }
 
+/// A spot redrawn this many times since the last look, at least
+/// [`VOLATILE_RATE`] times a second, is a clock or an animation, not news.
+pub const VOLATILE_REPEATS: usize = 3;
+pub const VOLATILE_RATE: f64 = 0.6;
+
+/// Auto vision (Ryan 2026-12-17 via Sentinel becb7072): did a monitor
+/// really change since the model's last look, judged from the stream's
+/// dirty rectangles (`rects`, every one logged in `seconds`)? Caret-thin
+/// rectangles are ignored; so is a spot redrawn [`VOLATILE_REPEATS`] or more
+/// times at [`VOLATILE_RATE`] a second or faster (a ticking clock: once a
+/// second at the same place). Whatever is left is real motion. Returns the
+/// verdict and why, for the turn's log line.
+pub fn real_motion(rects: &[Rect], seconds: f64) -> (bool, String) {
+    let area = |r: &Rect| ((r.x1 - r.x0).max(0) as i64) * ((r.y1 - r.y0).max(0) as i64);
+    let thin = |r: &Rect| {
+        let (w, h) = ((r.x1 - r.x0) as u32, (r.y1 - r.y0) as u32);
+        (w <= THIN_PX && h <= THIN_LEN) || (h <= THIN_PX && w <= THIN_LEN)
+    };
+    let overlap = |a: &Rect, b: &Rect| {
+        let w = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0) as i64;
+        let h = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0) as i64;
+        2 * w * h >= area(a).min(area(b)).max(1)
+    };
+    let solid: Vec<&Rect> = rects.iter().filter(|r| !thin(r) && area(r) > 0).collect();
+    let thin_n = rects.len() - solid.len();
+    let mut volatile = 0;
+    let mut real: Vec<&Rect> = Vec::new();
+    for r in &solid {
+        let times = solid.iter().filter(|o| overlap(r, o)).count();
+        if times >= VOLATILE_REPEATS && times as f64 / seconds.max(0.1) >= VOLATILE_RATE {
+            volatile += 1;
+        } else {
+            real.push(r);
+        }
+    }
+    let why = format!(
+        "{} change(s) in {seconds:.1} s: {thin_n} caret-thin, {volatile} at a spot redrawn {VOLATILE_REPEATS}+ times (clock, animation), {} real",
+        rects.len(),
+        real.len()
+    );
+    (!real.is_empty(), why)
+}
+
 /// Compare two frames. `region` is where the action happened (gray pixels);
 /// `None` means "anywhere" (everything is near). `ignore` masks pixels that
 /// were changing on their own.
@@ -368,6 +411,28 @@ mod tests {
         assert_eq!(c, Change::default());
         assert_eq!(c.verdict(), Verdict::None);
         assert!(!c.any());
+    }
+
+    #[test]
+    fn auto_vision_sees_a_new_word_but_not_a_clock_or_a_caret() {
+        let r = |x0, y0, x1, y1| Rect { x0, y0, x1, y1 };
+        let clock = r(300, 10, 380, 24);
+        let caret = r(100, 50, 101, 64);
+        // A clock ticked four times and the caret blinked in 4 s: nothing new.
+        let quiet = [clock, caret, clock, caret, clock, clock];
+        let (real, why) = real_motion(&quiet, 4.0);
+        assert!(!real, "{why}");
+        assert!(why.contains("2 caret-thin") && why.contains("4 at a spot") && why.ends_with("0 real"), "{why}");
+        // Plus a word appearing once: real.
+        let mut words = quiet.to_vec();
+        words.push(r(40, 120, 260, 140));
+        assert!(real_motion(&words, 4.0).0);
+        // The words line redrawn twice (a word every 5 s) is still news.
+        assert!(real_motion(&[r(40, 120, 260, 140), r(40, 120, 300, 140)], 6.0).0);
+        // But the same spot four times in a long wait is not volatile when slow.
+        let slow = [clock, clock, clock];
+        assert!(real_motion(&slow, 20.0).0, "three redraws in 20 s is a change, not a clock");
+        assert!(!real_motion(&[], 3.0).0);
     }
 
     #[test]

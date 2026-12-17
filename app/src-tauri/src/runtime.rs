@@ -60,7 +60,7 @@ pub struct AppSettings {
     /// auto | confirm
     pub act: String,
     pub control_port: u16,
-    /// video | screenshots: what a task's turns carry of each changed
+    /// auto | video | screenshots: what a task's turns carry of each changed
     /// monitor (Ryan 2026-12-17, "a toggle for either or").
     #[serde(default = "default_vision")]
     pub vision: String,
@@ -70,7 +70,8 @@ pub struct AppSettings {
 }
 
 fn default_vision() -> String {
-    "video".into()
+    // Ryan 2026-12-17 via Sentinel becb7072: Auto is the default.
+    "auto".into()
 }
 
 fn default_video_max_frames() -> u32 {
@@ -80,7 +81,7 @@ fn default_video_max_frames() -> u32 {
 /// The vision setting as the loop reads it.
 fn vision_of(s: &AppSettings) -> lh_agent::motion::VisionSettings {
     lh_agent::motion::VisionSettings {
-        mode: lh_agent::motion::Vision::parse(&s.vision).unwrap_or(lh_agent::motion::Vision::Video),
+        mode: lh_agent::motion::Vision::parse(&s.vision).unwrap_or(lh_agent::motion::Vision::Auto),
         max_frames: s.video_max_frames.clamp(4, 768),
     }
 }
@@ -1191,16 +1192,16 @@ mod tests {
     #[test]
     fn the_vision_toggle_validates_and_reaches_the_loops() {
         let (rt, _log, dir) = test_rt("vision");
-        assert_eq!(rt.snapshot().vision, "video");
+        assert_eq!(rt.snapshot().vision, "auto");
         assert!(rt.apply_mode(json!({ "vision": "pictures" })).is_err());
         let snap = rt.apply_mode(json!({ "vision": "screenshots" })).unwrap();
         assert_eq!(snap.vision, "screenshots");
         assert_eq!(rt.vision.lock().unwrap().mode, lh_agent::motion::Vision::Screenshots);
         let saved = std::fs::read_to_string(&rt.settings_path).unwrap();
         assert!(saved.contains("\"vision\": \"screenshots\""), "{saved}");
-        // An older settings file without the field loads as video.
+        // An older settings file without the field loads as auto.
         let old: AppSettings = serde_json::from_str(r#"{"backend":"basalt","base_url":null,"model":null,"hard_step_claude":false,"listen":"always","act":"auto","control_port":7431}"#).unwrap();
-        assert_eq!((old.vision.as_str(), old.video_max_frames), ("video", lh_agent::agent::DEFAULT_CLIP_FRAMES));
+        assert_eq!((old.vision.as_str(), old.video_max_frames), ("auto", lh_agent::agent::DEFAULT_CLIP_FRAMES));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

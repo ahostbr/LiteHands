@@ -19,6 +19,11 @@ use crate::agent::Shot;
 /// toggle for either or". Both come from the same stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vision {
+    /// Per turn and monitor: the clip when the screen really moved since
+    /// the model's last look (`lh_perceive::change::real_motion`), else the
+    /// latest picture alone (Ryan 2026-12-17 via Sentinel becb7072, "ya add
+    /// auto": the A/B found video faster on change and pictures on a still read).
+    Auto,
     /// The clip since the model's last look, then the latest picture.
     Video,
     /// The latest picture only.
@@ -28,14 +33,16 @@ pub enum Vision {
 impl Vision {
     pub fn parse(s: &str) -> Result<Vision, String> {
         match s {
+            "auto" => Ok(Vision::Auto),
             "video" => Ok(Vision::Video),
             "screenshots" => Ok(Vision::Screenshots),
-            other => Err(format!("vision must be video|screenshots, got {other}")),
+            other => Err(format!("vision must be auto|video|screenshots, got {other}")),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Vision::Auto => "auto",
             Vision::Video => "video",
             Vision::Screenshots => "screenshots",
         }
@@ -133,6 +140,7 @@ mod tests {
         };
         assert_eq!((frames(8), frames(16), frames(30), frames(2)), (Some(8), Some(16), Some(30), Some(4)));
         assert_eq!(Vision::parse("screenshots"), Ok(Vision::Screenshots));
+        assert_eq!(Vision::parse("auto").map(Vision::as_str), Ok("auto"));
         assert!(Vision::parse("pictures").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
