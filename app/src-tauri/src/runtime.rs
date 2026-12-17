@@ -192,14 +192,42 @@ fn shot_of(m: &lh_perceive::monitors::Monitor) -> Result<Shot, String> {
     Ok(Shot { monitor: *m, w, h, jpeg, gray: Some(Arc::new(gray)) })
 }
 
+/// The running task's active stream (`lh_perceive::stream`), shared by the
+/// screen checks, the frames after each round and the clips. `None` while
+/// idle (D5: screenshots only then).
+pub type StreamSlot = Arc<Mutex<Option<Arc<lh_perceive::stream::Recorder>>>>;
+
+/// The stream's latest frame of `monitor` when it is on the `w`x`h` grid.
+fn streamed(slot: &StreamSlot, monitor: u32, w: u32, h: u32) -> Option<Arc<lh_perceive::stream::Snapshot>> {
+    let rec = slot.lock().unwrap().clone()?;
+    rec.latest(monitor).filter(|s| (s.w, s.h) == (w, h))
+}
+
 /// RUNTIME ONLY: the live desktop for the screen checks around each input
-/// action (lh_agent::verify): BitBlt for the pixels, GetGUIThreadInfo for
-/// the caret, the foreground window's rectangle.
-pub struct DesktopProbe;
+/// action (lh_agent::verify): the active stream's frames and the OS change
+/// reports while a task streams, else BitBlt; GetGUIThreadInfo for the
+/// caret; the foreground window's rectangle.
+pub struct DesktopProbe {
+    pub stream: StreamSlot,
+}
 
 impl Probe for DesktopProbe {
     fn gray(&self, monitor: &lh_perceive::monitors::Monitor, w: u32, h: u32) -> Result<lh_perceive::change::Gray, String> {
-        lh_perceive::capture::gray_of(monitor, w, h)
+        match streamed(&self.stream, monitor.id, w, h) {
+            Some(s) => Ok((*s.gray).clone()),
+            None => lh_perceive::capture::gray_of(monitor, w, h),
+        }
+    }
+    fn changes_since(
+        &self,
+        monitor: &lh_perceive::monitors::Monitor,
+        w: u32,
+        h: u32,
+        t: std::time::Instant,
+    ) -> Option<Vec<lh_perceive::change::Rect>> {
+        streamed(&self.stream, monitor.id, w, h)?;
+        let rec = self.stream.lock().unwrap().clone()?;
+        rec.changes_since(monitor.id, t)
     }
     fn caret(&self) -> Option<Area> {
         lh_perceive::focus::caret().map(area)
@@ -230,6 +258,7 @@ fn build_loop(
     safety: &Arc<Safety>,
     log: &Arc<Log>,
     busy: &Arc<AtomicBool>,
+    stream: &StreamSlot,
 ) -> Result<AgentLoop, String> {
     let primary = build_backend(&settings_to_backend(s))?;
     let escalation = build_escalation(s)?;
@@ -246,7 +275,7 @@ fn build_loop(
     )?
     .sharing_busy(busy.clone())
     .with_screens(Arc::new(capture_shots))
-    .with_probe(Arc::new(DesktopProbe))
+    .with_probe(Arc::new(DesktopProbe { stream: stream.clone() }))
     .with_cloud_endpoints(cloud_endpoint(s), escalation_cloud))
 }
 
@@ -428,6 +457,8 @@ pub struct Runtime {
     pub tools: Arc<Tools>,
     /// One busy flag for every loop the runtime ever builds.
     busy: Arc<AtomicBool>,
+    /// The running task's active stream, shared by every loop.
+    pub stream: StreamSlot,
     /// Swapped wholesale when the backend or the hard-step switch changes;
     /// a task in flight keeps the loop it started with.
     pub loop_cell: RwLock<Arc<AgentLoop>>,
@@ -463,7 +494,8 @@ impl Runtime {
         );
         let tools = Tools::new(log.clone(), safety.clone(), None, Arc::new(ShellLauncher));
         let busy = Arc::new(AtomicBool::new(false));
-        let loop_ = build_loop(&settings, &runner, &tools, &safety, &log, &busy)?;
+        let stream: StreamSlot = Arc::new(Mutex::new(None));
+        let loop_ = build_loop(&settings, &runner, &tools, &safety, &log, &busy, &stream)?;
         let settings = Arc::new(Mutex::new(settings));
         Ok(Arc::new(Self {
             log,
@@ -474,6 +506,7 @@ impl Runtime {
             runner,
             tools,
             busy,
+            stream,
             loop_cell: RwLock::new(Arc::new(loop_)),
             ptt_held: Arc::new(AtomicBool::new(false)),
             ptt_installed: AtomicBool::new(false),
@@ -537,7 +570,7 @@ impl Runtime {
         // 2. Backend-affecting change: build the new loop FIRST so a
         //    failure leaves every old state intact.
         if loop_rebuild {
-            let new_loop = build_loop(&candidate, &self.runner, &self.tools, &self.safety, &self.log, &self.busy)?;
+            let new_loop = build_loop(&candidate, &self.runner, &self.tools, &self.safety, &self.log, &self.busy, &self.stream)?;
             *self.loop_cell.write().unwrap() = Arc::new(new_loop);
         }
 

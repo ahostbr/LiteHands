@@ -7,7 +7,9 @@
 //! instructions for getting the FFmpeg shared DLLs onto the box.
 //!
 //! Downloading/installing the DLLs is NOT done by this crate: it touches the
-//! engine dir, so it needs Sentinel's go-ahead first (sub-plan T2.5).
+//! engine dir, so it needs Sentinel's go-ahead first (sub-plan T2.5). They
+//! were copied beside basalt.exe on 2026-12-17 (Sentinel bf7f3250), with the
+//! same build's ffmpeg.exe, which [`find_encoder`] finds for the clips.
 
 /// What the server's startup line says about video.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,13 +60,30 @@ startup line prints 'video  on, FFmpeg <N>'.
 Until then every video request is refused with the server's own reason;
 lh-perceive falls back to PNG frames (video.rs select_parts).";
 
-/// Locate an ffmpeg executable on PATH (for the segment encoder). None when
-/// the box has no ffmpeg binary — callers fall back to PNG parts.
-pub fn find_ffmpeg() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("ffmpeg.exe"))
+/// The ffmpeg that encodes clips: `LITEHANDS_FFMPEG` when set, else the
+/// LGPL build bundled beside Basalt (`~/.litesuite/llm/basalt-*/bin`, the
+/// newest folder first). Never PATH: whatever ffmpeg happens to be there
+/// (on this box a 2022 build shipped with RemotePC) is an unknown build
+/// under an unknown licence. `Err` says what was looked at, for the
+/// "video OFF" line.
+pub fn find_encoder() -> Result<std::path::PathBuf, String> {
+    if let Some(p) = std::env::var_os("LITEHANDS_FFMPEG") {
+        let p = std::path::PathBuf::from(p);
+        return if p.is_file() { Ok(p) } else { Err(format!("LITEHANDS_FFMPEG={} is not a file", p.display())) };
+    }
+    let home = std::env::var_os("USERPROFILE").ok_or("USERPROFILE is not set")?;
+    let llm = std::path::Path::new(&home).join(".litesuite").join("llm");
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&llm)
+        .map_err(|e| format!("no ffmpeg: cannot list {}: {e}", llm.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("basalt-")))
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .rev()
+        .map(|d| d.join("bin").join("ffmpeg.exe"))
         .find(|p| p.is_file())
+        .ok_or_else(|| format!("no ffmpeg.exe in {}\\basalt-*\\bin (set LITEHANDS_FFMPEG)", llm.display()))
 }
 
 #[cfg(test)]

@@ -105,20 +105,24 @@ pub fn downscale_png(monitor: &Monitor, rgba: &[u8]) -> Result<IdleFrame, String
     Ok(IdleFrame { monitor: monitor.id, w, h, png })
 }
 
+/// The size the model sees a `w`x`h` monitor at: long side [`LONG_SIDE`],
+/// never upscaled. Screenshots and the active stream share it, so a point
+/// means the same pixel in both.
+pub fn model_size(w: u32, h: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if long > LONG_SIDE {
+        let ratio = LONG_SIDE as f64 / long as f64;
+        (((w as f64 * ratio).round() as u32).max(1), ((h as f64 * ratio).round() as u32).max(1))
+    } else {
+        (w, h)
+    }
+}
+
 fn downscale(monitor: &Monitor, rgba: &[u8]) -> Result<image::RgbaImage, String> {
     use image::imageops::{FilterType, resize};
     let img = image::RgbaImage::from_raw(monitor.width, monitor.height, rgba.to_vec())
         .ok_or_else(|| format!("image dims overflow monitor {}x{}", monitor.width, monitor.height))?;
-    let long = img.width().max(img.height());
-    let (w, h) = if long > LONG_SIDE {
-        let ratio = LONG_SIDE as f64 / long as f64;
-        (
-            ((img.width() as f64 * ratio).round() as u32).max(1),
-            ((img.height() as f64 * ratio).round() as u32).max(1),
-        )
-    } else {
-        (img.width(), img.height())
-    };
+    let (w, h) = model_size(img.width(), img.height());
     if (w, h) == (img.width(), img.height()) {
         return Ok(img);
     }

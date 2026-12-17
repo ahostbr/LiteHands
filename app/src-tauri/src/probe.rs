@@ -108,6 +108,13 @@ pub fn summarize(samples: &[Sample]) -> Value {
 struct FixtureProbe {
     window: Area,
     keep: Option<lh_perceive::change::Rect>,
+    /// `--stream`: pictures and change reports from the active stream (as
+    /// a running task gets them) instead of a BitBlt per look.
+    stream: Option<Arc<lh_perceive::stream::Recorder>>,
+}
+
+fn overlaps(a: lh_perceive::change::Rect, b: lh_perceive::change::Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 }
 
 /// Blank every pixel outside `keep`.
@@ -123,7 +130,12 @@ pub fn keep_only(g: &mut lh_perceive::change::Gray, keep: lh_perceive::change::R
 
 impl Probe for FixtureProbe {
     fn gray(&self, m: &lh_perceive::monitors::Monitor, w: u32, h: u32) -> Result<lh_perceive::change::Gray, String> {
-        let mut g = lh_perceive::capture::gray_of(m, w, h)?;
+        let streamed = self.stream.as_ref().and_then(|r| r.latest(m.id)).filter(|s| (s.w, s.h) == (w, h));
+        let mut g = match streamed {
+            Some(s) => (*s.gray).clone(),
+            None if self.stream.is_some() => return Err(format!("monitor {} does not stream on a {w}x{h} grid", m.id)),
+            None => lh_perceive::capture::gray_of(m, w, h)?,
+        };
         if let Some(keep) = self.keep {
             keep_only(&mut g, keep);
         }
@@ -135,10 +147,19 @@ impl Probe for FixtureProbe {
     fn foreground(&self) -> Option<Area> {
         Some(self.window)
     }
+    fn changes_since(&self, m: &lh_perceive::monitors::Monitor, _w: u32, _h: u32, t: Instant) -> Option<Vec<lh_perceive::change::Rect>> {
+        let rects = self.stream.as_ref()?.changes_since(m.id, t)?;
+        Some(match self.keep {
+            // Changes outside the fixture are blanked out of the pictures,
+            // so they are not changes here either.
+            Some(keep) => rects.into_iter().filter(|r| overlaps(*r, keep)).collect(),
+            None => rects,
+        })
+    }
 }
 
 /// RUNTIME ONLY: opens the fixture window and captures the screen.
-pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: bool, log: &Arc<Log>) -> Result<PathBuf, String> {
+pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: bool, stream: bool, log: &Arc<Log>) -> Result<PathBuf, String> {
     let started = Instant::now();
     let layout = lh_perceive::capture::enumerate()?;
     // The rightmost monitor's bottom-right corner, above the taskbar.
@@ -186,7 +207,16 @@ pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: b
         let (x0, y0) = to_gray(r.left, r.top);
         let (x1, y1) = to_gray(r.right, r.bottom);
         let keep = (!whole_monitor).then_some(lh_perceive::change::Rect { x0, y0, x1, y1 });
-        let probe: Arc<dyn Probe> = Arc::new(FixtureProbe { window, keep });
+        let recorder = if stream {
+            let rec = Arc::new(lh_perceive::stream::Recorder::start(&[monitor], lh_perceive::video::SegmentSpec::default_spec().fps));
+            for (id, r) in rec.ready(Duration::from_secs(3)) {
+                r.map_err(|e| format!("monitor {id} does not stream: {e}"))?;
+            }
+            Some(rec)
+        } else {
+            None
+        };
+        let probe: Arc<dyn Probe> = Arc::new(FixtureProbe { window, keep, stream: recorder.clone() });
         let safety = Safety::new(log.clone(), Some("probe-change".into()));
         let mut samples = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -229,6 +259,8 @@ pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: b
             "seconds": seconds,
             "clock": clock,
             "scope": if whole_monitor { "monitor" } else { "window" },
+            "source": if stream { "stream (DXGI duplication, dirty rects)" } else { "bitblt" },
+            "stream_stats": recorder.as_ref().map(|r| stats_json(&r.stats())),
             "fixture": fixture.display().to_string(),
             "window": [r.left, r.top, r.right, r.bottom],
             "monitor": { "id": monitor.id, "width": monitor.width, "height": monitor.height },
@@ -243,7 +275,13 @@ pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: b
         });
         let dir = root.join("harness").join("receipts");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{}-probe-change{}{}.json", lh_log::ts_now().replace(':', "-"), if clock { "" } else { "-noclock" }, if whole_monitor { "-monitor" } else { "" }));
+        let path = dir.join(format!(
+            "{}-probe-change{}{}{}.json",
+            lh_log::ts_now().replace(':', "-"),
+            if clock { "" } else { "-noclock" },
+            if whole_monitor { "-monitor" } else { "" },
+            if stream { "-stream" } else { "" }
+        ));
         std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let _ = log.emit(Stage::Perceive, "probe_end", json!({ "probe": "change", "receipt": path.display().to_string(), "summary": receipt["summary"] }));
         Ok(path)
@@ -253,6 +291,160 @@ pub fn run_change_probe(root: &Path, seconds: u64, clock: bool, whole_monitor: b
     let _ = child.wait();
     let _ = std::fs::remove_file(&events);
     let _ = std::fs::remove_file(&fixture_err);
+    result
+}
+
+fn stats_json(stats: &[lh_perceive::stream::Stats]) -> Value {
+    stats
+        .iter()
+        .map(|s| {
+            let mut w = s.work_us.clone();
+            w.sort_unstable();
+            json!({
+                "monitor": s.monitor, "updates": s.updates, "rects": s.rects, "reopened": s.reopened,
+                "work_us_p50": w.get(w.len() / 2), "work_us_p95": w.get(w.len() * 95 / 100), "work_us_max": w.last(),
+                "error": s.error,
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// --probe stream (the active stream: DXGI duplication + clips)
+// ---------------------------------------------------------------------------
+
+fn monitors_grid(m: &lh_perceive::monitors::Monitor) -> (u32, u32) {
+    lh_perceive::idle::model_size(m.width, m.height)
+}
+
+/// Decode an MP4 back with the same ffmpeg; the number of frames it holds.
+fn decoded_frames(ffmpeg: &Path, clip: &Path) -> Result<usize, String> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(clip)
+        .args(["-f", "framemd5", "-"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("decode: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("decode failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count())
+}
+
+/// RUNTIME ONLY: stream every monitor for `seconds` with the change fixture
+/// running (its clock and words are the motion), then measure what the
+/// stream costs, check its pictures against a BitBlt, and encode and decode
+/// one clip per monitor. Every clip is deleted. Sends no input.
+pub fn run_stream_probe(root: &Path, seconds: u64, log: &Arc<Log>) -> Result<PathBuf, String> {
+    use lh_perceive::stream::Recorder;
+    use lh_perceive::video::{FfmpegEncoder, SegmentSpec, TURN_MAX_FRAMES};
+    let started = Instant::now();
+    let layout = lh_perceive::capture::enumerate()?;
+    let monitors: Vec<_> = layout.monitors().to_vec();
+    let fm = *monitors.iter().max_by_key(|m| m.left + m.width as i32).ok_or("no monitor")?;
+    let (x, y) = (fm.left + fm.width as i32 - 480, fm.top + fm.height as i32 - 300);
+    let fixture = root.join("harness").join("fixtures").join("change-window.ps1");
+    let tmp = std::env::temp_dir().join(format!("lh-stream-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let events = tmp.join("fixture.log");
+    let fixture_err = tmp.join("fixture.err");
+    let args: Vec<String> = vec![
+        "-Log".into(), events.display().to_string(),
+        "-X".into(), x.to_string(), "-Y".into(), y.to_string(),
+        "-Seconds".into(), (seconds + 20).to_string(), "-Clock".into(), "1".into(),
+    ];
+    let mut child = spawn_fixture(&fixture, &args, &fixture_err)?;
+    let result = (|| -> Result<PathBuf, String> {
+        wait_for_window("LiteHands change fixture", Duration::from_secs(20)).map_err(|e| {
+            format!("{e}; fixture said: {}", std::fs::read_to_string(&fixture_err).unwrap_or_default().trim())
+        })?;
+        std::thread::sleep(Duration::from_millis(1500)); // first paint
+        let fps = SegmentSpec::default_spec().fps;
+        let t0 = Instant::now();
+        let rec = Recorder::start(&monitors, fps);
+        let ready = rec.ready(Duration::from_secs(3));
+        let ready_ms = t0.elapsed().as_millis() as u64;
+        let _ = log.emit(Stage::Perceive, "probe_start", json!({ "probe": "stream", "seconds": seconds, "monitors": monitors.len(), "ready_ms": ready_ms }));
+        let window_start = Instant::now();
+        std::thread::sleep(Duration::from_secs(seconds));
+        // The stream's picture against a BitBlt of the same moment.
+        // Three tries each: motion differs between tries, a colour pipeline
+        // difference (HDR, a colour profile) does not.
+        let mut same = Vec::new();
+        for m in &monitors {
+            for attempt in 0..3 {
+                let Some(_) = rec.latest(m.id) else { break };
+                let t = Instant::now();
+                let blt = lh_perceive::capture::gray_of(m, monitors_grid(m).0, monitors_grid(m).1)?;
+                let blt_ms = t.elapsed().as_millis() as u64;
+                let s = rec.latest(m.id).unwrap(); // the latest, as close to the BitBlt as can be
+                let quiet = rec.changes_since(m.id, t).is_some_and(|r| r.is_empty());
+                let c = lh_perceive::change::compare(&s.gray, &blt, None, None);
+                let n = s.gray.px.len().max(1) as f64;
+                let mean = |g: &lh_perceive::change::Gray| g.px.iter().map(|&p| p as f64).sum::<f64>() / n;
+                let mad = s.gray.px.iter().zip(&blt.px).map(|(&a, &b)| (a as f64 - b as f64).abs()).sum::<f64>() / n;
+                same.push(json!({
+                    "monitor": m.id, "try": attempt, "grid": [s.w, s.h], "differing_px": c.raw_px,
+                    "real_px": c.near_px + c.elsewhere_px, "bitblt_gray_ms": blt_ms,
+                    "quiet_during_bitblt": quiet,
+                    "mean_stream": (mean(&s.gray) * 10.0).round() / 10.0, "mean_bitblt": (mean(&blt) * 10.0).round() / 10.0,
+                    "mean_abs_diff": (mad * 100.0).round() / 100.0,
+                }));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        // One clip per monitor, of the whole run (capped at the window).
+        let ffmpeg = lh_perceive::ffmpeg::find_encoder()?;
+        let encoder = FfmpegEncoder { binary: ffmpeg.clone() };
+        let mut clips = Vec::new();
+        for m in &monitors {
+            let out = tmp.join(format!("m{}.mp4", m.id));
+            let row = match rec.clip(m.id, window_start, TURN_MAX_FRAMES as usize, &encoder, &out) {
+                Ok(c) => {
+                    let decoded = decoded_frames(&ffmpeg, &c.path);
+                    json!({ "monitor": m.id, "frames": c.frames, "distinct": c.distinct, "seconds": c.seconds,
+                            "bytes": c.bytes, "encode_ms": c.encode_ms, "fps": c.fps,
+                            "decoded_frames": decoded.as_ref().ok(), "decode_error": decoded.err() })
+                }
+                Err(e) => json!({ "monitor": m.id, "error": e }),
+            };
+            let _ = std::fs::remove_file(&out);
+            clips.push(row);
+        }
+        let stats = stats_json(&rec.stats());
+        drop(rec);
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let receipt = json!({
+            "probe": "stream",
+            "ts": lh_log::ts_now(),
+            "app": exe,
+            "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else if exe.to_lowercase().contains("\\debug\\") { "debug" } else { "unknown" },
+            "seconds": seconds,
+            "fps": fps,
+            "ffmpeg": ffmpeg.display().to_string(),
+            "encoder": lh_perceive::video::H264_ENCODER,
+            "bitrate": lh_perceive::video::H264_BITRATE,
+            "fixture_monitor": fm.id,
+            "monitors": monitors.iter().map(|m| json!({ "id": m.id, "left": m.left, "top": m.top, "width": m.width, "height": m.height })).collect::<Vec<_>>(),
+            "ready_ms": ready_ms,
+            "ready": ready.iter().map(|(id, r)| json!({ "monitor": id, "ok": r.is_ok(), "error": r.as_ref().err() })).collect::<Vec<_>>(),
+            "stats": stats,
+            "stream_vs_bitblt": same,
+            "clips": clips,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        let dir = root.join("harness").join("receipts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}-probe-stream.json", lh_log::ts_now().replace(':', "-")));
+        std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let _ = log.emit(Stage::Perceive, "probe_end", json!({ "probe": "stream", "receipt": path.display().to_string() }));
+        Ok(path)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
     result
 }
 

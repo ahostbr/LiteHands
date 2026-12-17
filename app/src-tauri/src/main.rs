@@ -34,6 +34,9 @@ struct Args {
     probe_clock: bool,
     /// Judge the whole monitor, not only the fixture window.
     probe_whole_monitor: bool,
+    /// `--stream`: the change probe reads the active stream (DXGI
+    /// duplication and its dirty rectangles) instead of BitBlt.
+    probe_stream: bool,
 }
 
 fn parse_args(argv: impl Iterator<Item = String>) -> Args {
@@ -49,6 +52,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         probe_seconds: 60,
         probe_clock: true,
         probe_whole_monitor: false,
+        probe_stream: false,
     };
     let mut it = argv.peekable();
     while let Some(a) = it.next() {
@@ -79,6 +83,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
             }
             "--no-clock" => args.probe_clock = false,
             "--whole-monitor" => args.probe_whole_monitor = true,
+            "--stream" => args.probe_stream = true,
             "--script" => {
                 if let Some(v) = it.next() {
                     args.script = Some(v.into());
@@ -155,9 +160,10 @@ fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
 fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
     let root = std::env::current_dir().unwrap_or_default();
     let result = match name {
-        "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, log),
+        "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, args.probe_stream, log),
+        "stream" => litehands_app_lib::probe::run_stream_probe(&root, args.probe_seconds, log),
         "controls" => litehands_app_lib::probe::run_controls_probe(&root, log),
-        other => Err(format!("unknown probe {other:?} (change, controls)")),
+        other => Err(format!("unknown probe {other:?} (change, controls, stream)")),
     };
     match result {
         Ok(path) => {

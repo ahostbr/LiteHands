@@ -9,11 +9,12 @@
 //! path. When `Caps.video` is false, fall back to the last 3 PNG frames as
 //! `image_url` parts.
 //!
-//! Encoding runs through an ffmpeg child process (rawvideo in, libx264 out —
-//! the pattern LiteRec proves on this family of machines). Media Foundation
-//! is deliberately not implemented: it is a large API surface for a path this
-//! box cannot exercise today (Basalt video is off until the FFmpeg DLLs sit
-//! beside the server, D14).
+//! Encoding runs through an ffmpeg child process (rawvideo in, H.264 MP4
+//! out — the pattern LiteRec proves on this family of machines). The ffmpeg
+//! is the LGPL build bundled beside Basalt (D14), which has no libx264 (GPL):
+//! it encodes with libopenh264, measured fastest of its H.264 encoders on
+//! this box (30 frames 1280x536, process start included, 2026-12-17:
+//! libopenh264 101 ms, h264_mf 147 ms, h264_nvenc 316 ms).
 
 use std::{
     fs,
@@ -44,7 +45,8 @@ pub const FALLBACK_FRAMES: usize = 3;
 pub struct RawFrame {
     pub w: u32,
     pub h: u32,
-    pub rgba: Vec<u8>,
+    /// Shared: a still monitor repeats one frame through a whole clip.
+    pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
 /// A rolling segment: capture rate and window length.
@@ -99,9 +101,13 @@ impl SegmentEncoder for FixtureEncoder {
     }
 }
 
-/// Real encoder: ffmpeg child process, rawvideo RGBA in on stdin, libx264
-/// MP4 out. Availability is checked with [`crate::ffmpeg::find_ffmpeg`];
-/// callers fall back to PNG parts when it is absent.
+/// The H.264 encoder the bundled LGPL ffmpeg has (see the module notes).
+pub const H264_ENCODER: &str = "libopenh264";
+/// Clip bitrate: screen text stays legible at 1280 wide.
+pub const H264_BITRATE: &str = "2M";
+
+/// Real encoder: ffmpeg child process, rawvideo RGBA in on stdin, H.264
+/// MP4 out. The binary comes from [`crate::ffmpeg::find_encoder`].
 pub struct FfmpegEncoder {
     pub binary: PathBuf,
 }
@@ -115,24 +121,35 @@ impl SegmentEncoder for FfmpegEncoder {
         if !frames.iter().all(|f| f.w == first.w && f.h == first.h) {
             return Err("mixed frame sizes in one segment".to_string());
         }
-        let mut child = Command::new(&self.binary)
-            .args([
+        let mut cmd = Command::new(&self.binary);
+        cmd.args([
                 "-y",
+                "-hide_banner",
+                "-loglevel", "error",
                 "-f", "rawvideo",
                 "-pix_fmt", "rgba",
                 "-s", &size,
                 "-r", &spec.fps.to_string(),
                 "-i", "pipe:0",
-                "-c:v", "libx264",
+                // yuv420p needs even sides (1080 * 1280/1920 is fine; odd
+                // monitor sizes are padded by a pixel).
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v", H264_ENCODER,
+                "-b:v", H264_BITRATE,
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
             ])
             .arg(out)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn ffmpeg: {e}"))?;
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            // No console window flashes up from a GUI app.
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("spawn ffmpeg: {e}"))?;
         {
             let stdin = child.stdin.as_mut().ok_or("ffmpeg stdin missing")?;
             for frame in frames {
@@ -213,7 +230,7 @@ mod tests {
 
     fn frames(n: usize) -> Vec<RawFrame> {
         (0..n)
-            .map(|i| RawFrame { w: 8, h: 4, rgba: vec![i as u8; 8 * 4 * 4] })
+            .map(|i| RawFrame { w: 8, h: 4, rgba: std::sync::Arc::new(vec![i as u8; 8 * 4 * 4]) })
             .collect()
     }
 

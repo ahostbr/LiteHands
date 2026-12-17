@@ -54,6 +54,13 @@ pub trait Probe: Send + Sync {
     fn controls(&self) -> Option<Result<Controls, String>> {
         None
     }
+    /// Where `monitor`'s picture changed after `t`, on the grid of a `w`x`h`
+    /// screenshot, as the OS reported it (Desktop Duplication's dirty and
+    /// move rectangles). `None` when there are no such reports: then every
+    /// look compares pixels.
+    fn changes_since(&self, _monitor: &Monitor, _w: u32, _h: u32, _t: Instant) -> Option<Vec<Rect>> {
+        None
+    }
 }
 
 /// Half-size of the region around a click that counts as "where it acted".
@@ -236,11 +243,21 @@ impl Verifier {
         }
         let acted_at = started.elapsed().as_millis() as u64;
         let mut looks = 0;
+        // Looks the OS change reports answered alone: nothing changed on
+        // the monitor since the action, so there was nothing to compare.
+        let mut quiet_looks = 0;
         let mut change = change::Change::default();
         while looks == 0 || acted.elapsed() < LOOK_FOR {
             let wait = LOOK_EVERY.min(LOOK_FOR.saturating_sub(acted.elapsed()));
             if !self.pause(wait) {
                 return result;
+            }
+            looks += 1;
+            // Since `started`, not `acted`: a change between the "before"
+            // picture and the action must still be compared.
+            if self.probe.changes_since(&shot.monitor, shot.w, shot.h, started).is_some_and(|r| r.is_empty()) {
+                quiet_looks += 1;
+                continue;
             }
             let post = match self.probe.gray(&shot.monitor, shot.w, shot.h) {
                 Ok(g) => g,
@@ -249,7 +266,6 @@ impl Verifier {
                     return result;
                 }
             };
-            looks += 1;
             change = change::compare(&pre, &post, Some(target.region), mask.as_ref());
             if change.verdict() != Verdict::None {
                 break;
@@ -270,7 +286,7 @@ impl Verifier {
                 "tool": call.name, "monitor": shot.monitor.id, "verdict": verdict.as_str(),
                 "near_px": change.near_px, "elsewhere_px": change.elsewhere_px, "largest_px": change.largest_px,
                 "thin_px": change.thin_px, "volatile_px": change.volatile_px, "raw_px": change.raw_px,
-                "masked": mask.is_some(), "looks": looks,
+                "masked": mask.is_some(), "looks": looks, "quiet_looks": quiet_looks,
                 "pre_ms": pre_ms, "act_ms": acted_at - pre_ms, "total_ms": total_ms, "added_ms": added_ms,
             }),
         );
@@ -489,6 +505,44 @@ mod tests {
         let (mut v, dir, _log) = verifier("noise", seen, vec![pre, post], caret);
         let out = v.around(&call("type", json!({"text": "x"})), || "ok".into());
         assert!(out.contains("no visible change"), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The OS reports no change on the monitor: no look reads a picture.
+    struct Still {
+        grays: Mutex<u32>,
+    }
+
+    impl Probe for Still {
+        fn gray(&self, _m: &Monitor, _w: u32, _h: u32) -> Result<Gray, String> {
+            *self.grays.lock().unwrap() += 1;
+            Ok(flat(200))
+        }
+        fn caret(&self) -> Option<Area> {
+            None
+        }
+        fn foreground(&self) -> Option<Area> {
+            None
+        }
+        fn changes_since(&self, _m: &Monitor, _w: u32, _h: u32, _t: Instant) -> Option<Vec<Rect>> {
+            Some(vec![])
+        }
+    }
+
+    #[test]
+    fn with_os_change_reports_a_still_screen_is_never_compared() {
+        let dir = std::env::temp_dir().join("lh-agent-verify-still");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("verify-test", &dir).unwrap());
+        let safety = Safety::new(log.clone(), None);
+        let probe = Arc::new(Still { grays: Mutex::new(0) });
+        let mut v = Verifier::new(probe.clone(), log.clone(), safety, "t", &[shot(flat(200))]);
+        let out = v.around(&call("click", json!({"monitor": 0, "x": 50, "y": 50})), || "ok".into());
+        assert!(out.contains("no visible change"), "{out}");
+        assert_eq!(*probe.grays.lock().unwrap(), 1, "only the 'before' picture was read");
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("\"quiet_looks\":"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
