@@ -136,6 +136,8 @@ pub struct ActionRunner {
     request: RwLock<String>,
     /// How long a risky step waits in Auto mode ([`RISK_WAIT`]).
     risk_wait: Mutex<Duration>,
+    /// Live runs: the user's own input pauses the run.
+    human: RwLock<Option<Arc<crate::human::HumanWatch>>>,
 }
 
 impl ActionRunner {
@@ -160,6 +162,7 @@ impl ActionRunner {
             risk_desk: RwLock::new(None),
             request: RwLock::new(String::new()),
             risk_wait: Mutex::new(RISK_WAIT),
+            human: RwLock::new(None),
         })
     }
 
@@ -188,8 +191,16 @@ impl ActionRunner {
     /// Windows open before a guarded run are never chosen. Returns the title.
     pub fn focus_window(&self, needle: &str) -> Result<String, String> {
         let desk = self.desktop.read().unwrap().clone().ok_or("no desktop to focus windows on")?;
-        let all = desk.find(needle);
         let guard = self.guard.read().unwrap().clone();
+        if guard.as_ref().is_some_and(|g| g.area().is_some()) {
+            // A live run beside the user: the focus is never forced.
+            let e = "refused: focus_window is off in this run (the user is working on the other monitors and the \
+                     focus is never forced); click inside your own window on monitor 1 instead"
+                .to_string();
+            self.log_refusal(&e);
+            return Err(e);
+        }
+        let all = desk.find(needle);
         let allowed = |h: isize| guard.as_ref().is_none_or(|g| !g.is_protected(h));
         let Some((hwnd, title)) = all.iter().find(|(h, _)| allowed(*h)).cloned() else {
             if all.is_empty() {
@@ -223,14 +234,32 @@ impl ActionRunner {
     }
 
     fn guarded(&self, f: impl FnOnce(&ProtectedWindows) -> Result<(), String>) -> Result<(), String> {
-        let result = match self.guard.read().unwrap().as_ref() {
+        // The user's own input first: wait for them to stop (live runs).
+        if let Some(h) = self.human.read().unwrap().clone() {
+            h.wait_idle(&self.safety, &self.log, self.task_id.as_deref())?;
+        }
+        let guard = self.guard.read().unwrap().clone();
+        let result = match guard.as_ref() {
             Some(g) => f(g),
             None => Ok(()),
         };
         if let Err(e) = &result {
             self.log_refusal(e);
+        } else if let Some(g) = guard.as_ref().filter(|g| g.area().is_some()) {
+            // Live runs: which window had the focus at every step.
+            let data = json!({ "foreground": g.foreground_label() });
+            let _ = match &self.task_id {
+                Some(t) => self.log.emit_task(t, Stage::Task, "guard_ok", data),
+                None => self.log.emit(Stage::Task, "guard_ok", data),
+            };
         }
         result
+    }
+
+    /// Pause before each step while the user is using the mouse or keyboard
+    /// (live runs beside the user).
+    pub fn set_human_watch(&self, watch: Arc<crate::human::HumanWatch>) {
+        *self.human.write().unwrap() = Some(watch);
     }
 
     /// For run_command: refused when it drives windows during a guarded run.
@@ -369,7 +398,15 @@ impl ActionRunner {
     }
 
     fn inject(&self, ev: InputEvent) -> Result<(), String> {
-        self.backend.send(&ev)
+        let human = self.human.read().unwrap().clone();
+        if let Some(h) = &human {
+            h.note_inject();
+        }
+        let r = self.backend.send(&ev);
+        if let Some(h) = &human {
+            h.note_inject();
+        }
+        r
     }
 
     /// Confirm mode waits for a yes; Auto passes straight through.
@@ -428,6 +465,8 @@ impl ActionRunner {
     }
 
     pub fn point(&self, x: i32, y: i32) -> Result<(), String> {
+        // Pointing touches nothing: only a limited run's area applies.
+        self.guarded(|g| g.point_in_area(x, y))?;
         // Every action logs FIRST, then injects (T3.3), both inside
         // `Safety::act` so a halt cannot land between the two.
         self.safety.act(|| {
@@ -531,6 +570,12 @@ impl ActionRunner {
     }
 
     pub fn scroll(&self, amount: i32) -> Result<(), String> {
+        // A limited run: the wheel lands under the cursor, which the user may
+        // have left on their own monitor; over the run's focused window first.
+        let to = self.guard.read().unwrap().as_ref().and_then(|g| g.scroll_point());
+        if let Some((x, y)) = to {
+            self.point(x, y)?;
+        }
         self.guarded(|g| g.check_cursor())?;
         self.approve("scroll", format!("scroll {amount}"), None)?;
         self.safety.act(|| {

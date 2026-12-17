@@ -1,0 +1,22 @@
+# live-mon1/voice-1: idea #4 live. The harness opens a throwaway Chrome on
+# monitor 1 with two tabs; the app plays the spoken fixtures (not the mic)
+# into its voice session, and the local lane acts on that window with real
+# input: scroll down, next tab, zoom in. No model turn. Each phrase passes
+# when its action ran (local_done ok); a step the focus rule skips fails it.
+id = "live-voice-1"
+spoken = "(voice lane test: the phrases are the task)"
+timeout_s = 90
+audio = ["fixtures/voice/scroll-down.wav", "fixtures/voice/next-tab.wav", "fixtures/voice/zoom-in.wav"]
+
+[setup]
+launch = ["Start-Process chrome.exe -ArgumentList ('--user-data-dir=' + (Resolve-Path sandbox).Path + '\\browser-profile'), '--no-first-run', '--new-window', '--window-position=3480,40', '--window-size=1840,980', ((Resolve-Path fixtures\\form.html).Path), ((Resolve-Path fixtures\\sample.txt).Path)"]
+
+[setup.browser_profile]
+dir = "sandbox/browser-profile"
+downloads = "downloads"
+
+[[check]]
+kind = "log_count"
+event = "local_done"
+contains = "\"ok\":true"
+min = 3

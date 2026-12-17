@@ -1,0 +1,28 @@
+# live-mon1/desktop-1: v1's desktop-1 in the live run beside Ryan (Sentinel
+# 7cef5b4e, "yes test it keep it on mon1"): run with
+# `harness run --suite live-mon1 --only-area 3440,0,5360,1080`. The model sees
+# only monitor 1; the app moves the Explorer window there; idea #1's controls
+# list names the files.
+id = "live-desktop-1"
+spoken = "In Explorer, open the folder harness/sandbox/desktop-1 and rename the newest file in it to renamed.txt."
+timeout_s = 180
+
+[vars]
+sandbox = "sandbox/desktop-1"
+
+[setup]
+remove = ["{sandbox}/renamed.txt"]
+copy = [
+  ["{sandbox}/seed-a.txt", "fixtures/sandbox-seed/seed-a.txt"],
+  ["{sandbox}/seed-b.txt", "fixtures/sandbox-seed/seed-b.txt"],
+]
+touch = ["{sandbox}/seed-a.txt", "{sandbox}/seed-b.txt"]
+
+[[check]]
+kind = "sha_match"
+path = "{sandbox}/renamed.txt"
+reference = "fixtures/sandbox-seed/seed-b.txt"
+
+[[check]]
+kind = "file_exists"
+path = "{sandbox}/seed-a.txt"

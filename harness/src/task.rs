@@ -39,6 +39,12 @@ pub struct Setup {
     /// `--user-data-dir` set to it; the app refuses a browser started without.
     #[serde(default)]
     pub browser_profile: Option<BrowserProfile>,
+    /// PowerShell commands run (detached, no console, cwd = the harness
+    /// directory) after the rest of the setup and before the app spawns: a
+    /// window the task works in, placed by the command itself (live runs:
+    /// `Start-Process chrome.exe ... --window-position=...`). `{var}`s apply.
+    #[serde(default)]
+    pub launch: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -74,6 +80,15 @@ pub struct TaskDef {
     /// Fresh-state restoration applied before each spawn.
     #[serde(default)]
     pub setup: Setup,
+    /// Spoken WAVs (harness-relative) the app plays into its voice session
+    /// instead of running `spoken` through the model (the voice lane, idea #4).
+    #[serde(default)]
+    pub audio: Vec<String>,
+    /// "yes" or "no": the harness answers the first action that waits for a
+    /// yes (the risk check, idea #5) after checking that its overlay is on
+    /// the run's area.
+    #[serde(default)]
+    pub answer: Option<String>,
 }
 
 fn default_timeout_s() -> u64 {
@@ -99,6 +114,17 @@ pub enum Check {
     /// contains `text`. Used only alongside a geometry/on-disk check —
     /// never alone (sub-ws1-harness.md outcome rule).
     AnswerContains { text: String },
+    /// Log lines named `event` (and, with `contains`, whose data JSON holds
+    /// that text) number at least `min` and at most `max`.
+    LogCount {
+        event: String,
+        #[serde(default)]
+        contains: Option<String>,
+        #[serde(default)]
+        min: Option<usize>,
+        #[serde(default)]
+        max: Option<usize>,
+    },
 }
 
 impl Check {
@@ -111,6 +137,7 @@ impl Check {
             Check::JsonField { .. } => "json_field",
             Check::PointInRect { .. } => "point_in_rect",
             Check::AnswerContains { .. } => "answer_contains",
+            Check::LogCount { .. } => "log_count",
         }
     }
 }

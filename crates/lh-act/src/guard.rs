@@ -31,11 +31,22 @@ pub trait WindowProbe: Send + Sync {
     fn find(&self, needle: &str) -> Vec<(isize, String)>;
     /// Bring a window to the front and give it the focus.
     fn bring_forward(&self, hwnd: isize) -> Result<(), String>;
+    /// The window's rectangle (left, top, right, bottom).
+    fn rect(&self, _hwnd: isize) -> Option<[i32; 4]> {
+        None
+    }
+    /// A window that never takes the focus when clicked (WS_EX_NOACTIVATE).
+    fn no_activate(&self, _hwnd: isize) -> bool {
+        false
+    }
 }
 
 pub struct ProtectedWindows {
     set: HashSet<isize>,
     probe: Arc<dyn WindowProbe>,
+    /// A live run's one area (`LITEHANDS_ONLY_AREA`): nothing lands outside
+    /// it, and no step may take the focus from a window outside it.
+    area: Option<[i32; 4]>,
 }
 
 /// Parse a [`PROTECTED_ENV`] value. Unparseable entries are an error: a typo
@@ -79,15 +90,69 @@ const WINDOW_COMMANDS: &[&str] = &[
 
 impl ProtectedWindows {
     pub fn new(set: HashSet<isize>, probe: Arc<dyn WindowProbe>) -> Self {
-        Self { set, probe }
+        Self { set, probe, area: None }
     }
 
-    /// From [`PROTECTED_ENV`]: `Ok(None)` when it is unset or empty.
+    /// Limit the run to one desktop area (see [`Self::check_at`]).
+    pub fn with_area(mut self, area: Option<[i32; 4]>) -> Self {
+        self.area = area;
+        self
+    }
+
+    pub fn area(&self) -> Option<[i32; 4]> {
+        self.area
+    }
+
+    /// From [`PROTECTED_ENV`] and `LITEHANDS_ONLY_AREA`: `Ok(None)` when
+    /// both are unset or empty.
     #[cfg(windows)]
     pub fn from_env() -> Result<Option<Self>, String> {
+        let area = lh_perceive::monitors::only_area()?;
         match std::env::var(PROTECTED_ENV) {
-            Ok(v) if !v.trim().is_empty() => Ok(Some(Self::new(parse_list(&v)?, Arc::new(Win32Probe)))),
+            Ok(v) if !v.trim().is_empty() => Ok(Some(Self::new(parse_list(&v)?, Arc::new(Win32Probe)).with_area(area))),
+            _ if area.is_some() => Ok(Some(Self::new(HashSet::new(), Arc::new(Win32Probe)).with_area(area))),
             _ => Ok(None),
+        }
+    }
+
+    /// The foreground window as "title (hwnd)", for the per-step log.
+    pub fn foreground_label(&self) -> String {
+        let fg = self.probe.foreground();
+        let h = *fg.get(1).or(fg.first()).unwrap_or(&0);
+        format!("{:?} ({h})", self.probe.title(h))
+    }
+
+    /// In a limited run: the foreground window must be one of the run's
+    /// (not protected) and sit in the area. Else a key, text or a click
+    /// would land in, or take the focus from, a window that is not ours.
+    fn foreground_in_area(&self, what: &str) -> Result<(), String> {
+        let Some(area) = self.area else { return Ok(()) };
+        let fg = self.probe.foreground();
+        let Some(&root) = fg.get(1).or(fg.first()) else {
+            return Err(format!("skipped: no foreground window; {what} only into this run's own window on monitor 1"));
+        };
+        let ours = !fg.iter().any(|h| self.set.contains(h));
+        let inside = self
+            .probe
+            .rect(root)
+            .is_some_and(|r| lh_perceive::monitors::area_contains(area, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2));
+        if ours && inside {
+            Ok(())
+        } else {
+            Err(format!(
+                "skipped: the foreground window is {:?} ({root}), not one of this run's windows on monitor 1; \
+                 {what} only when this run's own window there has the focus (the focus is never forced)",
+                self.probe.title(root)
+            ))
+        }
+    }
+
+    pub fn point_in_area(&self, x: i32, y: i32) -> Result<(), String> {
+        match self.area {
+            Some(a) if !lh_perceive::monitors::area_contains(a, x, y) => {
+                Err(format!("refused: ({x}, {y}) is off monitor 1; this run may act only on monitor 1"))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -114,20 +179,52 @@ impl ProtectedWindows {
         }
     }
 
-    /// A click, drag end or similar at this desktop point.
+    /// A click, drag end or similar at this desktop point. In a limited run
+    /// the point must be in the area, and the click must not take the focus
+    /// from a window that is not the run's (a no-activate window never takes
+    /// it).
     pub fn check_at(&self, x: i32, y: i32) -> Result<(), String> {
+        self.check_point(x, y)?;
+        let hits = self.probe.at(x, y);
+        let target = hits.get(1).or(hits.first()).copied();
+        if target.is_some_and(|t| self.probe.no_activate(t)) {
+            return Ok(());
+        }
+        self.foreground_in_area("a click goes")
+    }
+
+    /// In a limited run with the cursor off the area: the centre of the
+    /// run's own focused window there, where a scroll may move the pointer
+    /// first. `None` otherwise.
+    pub fn scroll_point(&self) -> Option<(i32, i32)> {
+        let area = self.area?;
+        let (x, y) = self.probe.cursor()?;
+        if lh_perceive::monitors::area_contains(area, x, y) || self.foreground_in_area("").is_err() {
+            return None;
+        }
+        let fg = self.probe.foreground();
+        let r = self.probe.rect(*fg.get(1).or(fg.first())?)?;
+        Some(((r[0] + r[2]) / 2, (r[1] + r[3]) / 2))
+    }
+
+    /// A point with no click (the pointer, the wheel): in the area and not on
+    /// a protected window.
+    pub fn check_point(&self, x: i32, y: i32) -> Result<(), String> {
+        self.point_in_area(x, y)?;
         self.refuse(self.probe.at(x, y), &format!("({x}, {y}) is on"))
     }
 
     /// Keys and typed text go to the foreground window.
     pub fn check_foreground(&self) -> Result<(), String> {
-        self.refuse(self.probe.foreground(), "keys would go to")
+        self.refuse(self.probe.foreground(), "keys would go to")?;
+        self.foreground_in_area("keys and text go")
     }
 
-    /// The wheel goes to the window under the cursor.
+    /// The wheel goes to the window under the cursor (no focus change).
     pub fn check_cursor(&self) -> Result<(), String> {
         match self.probe.cursor() {
-            Some((x, y)) => self.check_at(x, y),
+            Some((x, y)) => self.check_point(x, y),
+            None if self.area.is_some() => Err("refused: no cursor position; the wheel lands under the cursor".into()),
             None => Ok(()),
         }
     }
@@ -200,6 +297,55 @@ mod win {
             SetForegroundWindow, ShowWindow, WindowFromPoint,
         },
     };
+
+    /// The window's rectangle on the desktop.
+    pub fn rect(h: isize) -> Option<[i32; 4]> {
+        use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: r is a valid out pointer.
+        (unsafe { GetWindowRect(h as HWND, &mut r) } != 0).then_some([r.left, r.top, r.right, r.bottom])
+    }
+
+    /// GWL_STYLE and GWL_EXSTYLE.
+    pub fn styles(h: isize) -> (u32, u32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW};
+        // SAFETY: plain query.
+        unsafe { (GetWindowLongPtrW(h as HWND, GWL_STYLE) as u32, GetWindowLongPtrW(h as HWND, GWL_EXSTYLE) as u32) }
+    }
+
+    /// Move (and if needed shrink) a window into `area` without activating
+    /// it or changing its z-order.
+    pub fn move_into(h: isize, area: [i32; 4]) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+        let Some(r) = rect(h) else { return false };
+        let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
+        let (w, hgt) = ((r[2] - r[0]).min(aw - 40), (r[3] - r[1]).min(ah - 80));
+        let (x, y) = (area[0] + (aw - w) / 2, area[1] + (ah - hgt) / 3);
+        // SAFETY: plain window call on a handle.
+        unsafe { SetWindowPos(h as HWND, std::ptr::null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER) != 0 }
+    }
+
+    /// When the process started, in Unix ms.
+    pub fn process_started_ms(pid: u32) -> Option<i64> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, FILETIME},
+            System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        // SAFETY: out pointers are valid; the handle is closed.
+        unsafe {
+            let ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if ph.is_null() {
+                return None;
+            }
+            let ok = GetProcessTimes(ph, &mut c, &mut e, &mut k, &mut u) != 0;
+            CloseHandle(ph);
+            let t = ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64;
+            // FILETIME: 100 ns since 1601.
+            ok.then(|| (t / 10_000) as i64 - 11_644_473_600_000)
+        }
+    }
 
     /// Visible top-level windows in z-order (front first), with titles.
     pub fn visible() -> Vec<(isize, String)> {
@@ -335,6 +481,18 @@ impl WindowProbe for Win32Probe {
     fn bring_forward(&self, hwnd: isize) -> Result<(), String> {
         win::bring_forward(hwnd)
     }
+    fn rect(&self, hwnd: isize) -> Option<[i32; 4]> {
+        win::rect(hwnd)
+    }
+    fn no_activate(&self, hwnd: isize) -> bool {
+        win::styles(hwnd).1 & 0x0800_0000 != 0 // WS_EX_NOACTIVATE
+    }
+}
+
+/// Live-run helpers for the window mover (the app's `--only-area` mode).
+#[cfg(windows)]
+pub mod live {
+    pub use super::win::{move_into, process_started_ms, rect, styles};
 }
 
 /// One window in a snapshot.
@@ -376,6 +534,8 @@ pub struct WindowFacts {
 fn closable_app(f: &WindowFacts) -> bool {
     matches!(f.process.as_str(), "msedge.exe" | "chrome.exe" | "notepad.exe")
         || (f.process == "explorer.exe" && f.class == "CabinetWClass")
+        // The harness's own fixture windows (harness/fixtures/*-window.ps1).
+        || (f.process == "powershell.exe" && f.title.starts_with("LiteHands ") && f.title.ends_with(" fixture"))
 }
 
 /// The windows to close after a task (Sentinel a32b9b58): only handles that
@@ -538,6 +698,35 @@ pub(crate) mod tests {
             *self.foreground.lock().unwrap() = hwnd;
             Ok(())
         }
+        fn rect(&self, hwnd: isize) -> Option<[i32; 4]> {
+            match hwnd {
+                1 => Some([0, 0, 1000, 900]),
+                2 => Some([1000, 0, 2000, 900]),
+                _ => None,
+            }
+        }
+    }
+
+    /// A live run limited to x 1000..2000 (window 2's side).
+    #[test]
+    fn a_limited_run_stays_in_its_area_and_never_takes_the_users_focus() {
+        let (g, desk) = guard();
+        let g = g.with_area(Some([1000, 0, 2000, 1000]));
+        assert!(g.check_at(1500, 500).is_ok(), "own window, own focus");
+        assert!(g.check_at(2500, 500).unwrap_err().contains("off monitor 1"));
+        assert!(g.point_in_area(500, 10).is_err());
+        // The user clicks their window: no click or key may take it back.
+        *desk.foreground.lock().unwrap() = 1;
+        let e = g.check_at(1500, 500).unwrap_err();
+        assert!(e.starts_with("skipped") && e.contains("Ryan's form") && e.contains("(1)"), "{e}");
+        assert!(g.check_foreground().is_err());
+        assert_eq!(g.scroll_point(), None, "no scroll while the focus is theirs");
+        // Own focus again, cursor on their monitor: scroll moves it over ours first.
+        *desk.foreground.lock().unwrap() = 2;
+        *desk.cursor.lock().unwrap() = (10, 10);
+        assert_eq!(g.scroll_point(), Some((1500, 450)));
+        assert!(g.check_cursor().is_err(), "the wheel itself is still checked where it lands");
+        assert_eq!(g.foreground_label(), "\"my form - Browser\" (2)");
     }
 
     pub fn guard() -> (ProtectedWindows, Arc<FakeDesktop>) {

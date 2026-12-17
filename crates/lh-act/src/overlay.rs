@@ -365,7 +365,7 @@ mod window {
 
     impl Overlay {
         pub fn create() -> Result<Self, String> {
-            let layout = lh_perceive::capture::enumerate()?;
+            let layout = lh_perceive::capture::enumerate_run()?;
             let monitors = layout.monitors().to_vec();
             let min_x = monitors.iter().map(|m| m.left).min().unwrap_or(0);
             let min_y = monitors.iter().map(|m| m.top).min().unwrap_or(0);

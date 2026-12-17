@@ -53,6 +53,9 @@ pub struct Options {
     /// Snapshot the windows open at the start and protect them from the run
     /// (Sentinel 9878ee57). Off only with `--no-window-guard` (runner tests).
     pub protect_windows: bool,
+    /// `--only-area l,t,r,b`: a live run beside the user, limited to one
+    /// monitor (passed to the app as `LITEHANDS_ONLY_AREA`).
+    pub only_area: Option<[i32; 4]>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,6 +95,13 @@ pub struct TaskReport {
     pub screen_checks: ScreenChecks,
     /// What each model turn was sent and what it took.
     pub turns: Vec<TurnReceipt>,
+    /// Live runs: steps skipped because the focus was not the run's own
+    /// window on the run's monitor (Sentinel e9f2f9dd: "the skip count per task").
+    pub skipped_steps: usize,
+    /// Live runs: pauses for the user's own mouse or keyboard input.
+    pub human_pauses: usize,
+    /// Live runs: what the harness saw (the confirm overlay's place, its answer).
+    pub live: Vec<String>,
 }
 
 /// Counts of the app's `perceive/change_check` and refusal lines for a task.
@@ -339,7 +349,14 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
                 halt,
                 cleanup,
                 screen_checks: screen_checks(&obs.entries),
-            turns: turn_receipts(&obs.entries),
+                turns: turn_receipts(&obs.entries),
+                skipped_steps: obs
+                    .entries
+                    .iter()
+                    .filter(|e| e.event == "guard_refused" && e.data["reason"].as_str().is_some_and(|r| r.starts_with("skipped")))
+                    .count(),
+                human_pauses: obs.entries.iter().filter(|e| e.event == "human_pause").count(),
+                live: obs.live.clone(),
             });
         }
     }
@@ -488,7 +505,30 @@ fn apply_setup(root: &Path, task: &TaskDef) -> Result<(), String> {
             .and_then(|f| f.set_modified(std::time::SystemTime::now()))
             .map_err(|e| format!("touch {p}: {e}"))?;
     }
+    for cmd in &task.setup.launch {
+        let cmd = crate::task::subst(cmd, &task.vars)?;
+        launch_detached(root, &cmd)?;
+    }
+    if !task.setup.launch.is_empty() {
+        // Let the windows come up before the app's first look.
+        thread::sleep(Duration::from_millis(3000));
+    }
     Ok(())
+}
+
+/// Run one PowerShell command line, detached and without a console window.
+fn launch_detached(root: &Path, cmd: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c.spawn().map(|_| ()).map_err(|e| format!("launch {cmd:?}: {e}"))
 }
 
 /// Wipe and re-make a Chromium profile (Edge and Chrome share the format)
@@ -548,15 +588,17 @@ fn run_task(
 
     // The app starts in --root: suite tasks name paths like
     // harness/fixtures/form.html relative to it.
-    let mut child = match Command::new(&opts.app)
-        .args(["--headless", "--script", &task_file.display().to_string()])
+    let mut cmd = Command::new(&opts.app);
+    cmd.args(["--headless", "--script", &task_file.display().to_string()])
         .current_dir(&opts.root)
         .env(lh_log::LOG_DIR_ENV, &opts.log_dir)
         .env("LITEHANDS_RUN_ID", run_id)
         .env(lh_act::guard::PROTECTED_ENV, protected_env)
-        .stdin(Stdio::piped())
-        .spawn()
-    {
+        .stdin(Stdio::piped());
+    if let Some(a) = opts.only_area {
+        cmd.env(lh_act::lh_perceive::monitors::ONLY_AREA_ENV, format!("{},{},{},{}", a[0], a[1], a[2], a[3]));
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             obs.note_fatal(format!("cannot spawn app {}: {e}", opts.app));
@@ -583,6 +625,29 @@ fn run_task(
                     obs.panic_sent_ms = Some(sent_ms);
                 }
             }
+        }
+        // A risky step waits for a yes (idea #5): look where its overlay is,
+        // then answer as the task says.
+        if let Some(answer) = task.answer.as_deref().filter(|_| !obs.answered)
+            && obs.entries.iter().any(|e| e.stage == Stage::Act && e.event == events::CONFIRM_WAIT)
+            && let Some(si) = stdin.as_mut()
+        {
+            thread::sleep(Duration::from_millis(400)); // the overlay draws
+            let overlays: Vec<_> = lh_act::guard::window_facts().into_iter().filter(|w| w.title == "LiteHands overlay").collect();
+            #[cfg(windows)]
+            let rects: Vec<Option<[i32; 4]>> = overlays.iter().map(|w| lh_act::guard::live::rect(w.hwnd)).collect();
+            #[cfg(not(windows))]
+            let rects: Vec<Option<[i32; 4]>> = overlays.iter().map(|_| None).collect();
+            let inside = !rects.is_empty()
+                && rects.iter().all(|r| {
+                    r.is_some_and(|r| opts.only_area.is_none_or(|a| r[0] >= a[0] && r[1] >= a[1] && r[2] <= a[2] && r[3] <= a[3]))
+                });
+            obs.live.push(format!("confirm overlay windows {rects:?} (area {:?}): inside={inside}", opts.only_area));
+            obs.overlay_in_area = Some(inside);
+            if si.write_all(format!("{answer}\n").as_bytes()).is_ok() && si.flush().is_ok() {
+                obs.live.push(format!("answered {answer:?}"));
+            }
+            obs.answered = true;
         }
         if Instant::now() >= deadline {
             end = RunEnd::TimedOut;
@@ -642,6 +707,12 @@ fn verdict_for(task: &TaskDef, obs: &Observed, anchor: &Path, end: RunEnd) -> (S
             {
                 failure = Some(format!("solved by shell, not on screen: {cmd}"));
             }
+            if failure.is_none() && task.answer.is_some() && obs.overlay_in_area != Some(true) {
+                failure = Some(match obs.overlay_in_area {
+                    None => "no action waited for a yes".to_string(),
+                    Some(_) => "the confirm overlay was not on the run's monitor".to_string(),
+                });
+            }
             match failure {
                 Some(detail) => ("fail".to_string(), detail, reports),
                 None => (
@@ -696,6 +767,12 @@ struct Observed {
     /// The timeout actually in force (task value or CLI override), for the
     /// fail reason.
     effective_timeout_s: u64,
+    /// Live runs: notes for the receipt.
+    live: Vec<String>,
+    /// The waiting action was answered (`TaskDef::answer`).
+    answered: bool,
+    /// Its overlay was seen inside the run's area when it was answered.
+    overlay_in_area: Option<bool>,
 }
 
 impl Observed {

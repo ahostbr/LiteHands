@@ -35,6 +35,33 @@ fn check_strings(check: &Check) -> Vec<&str> {
         Check::JsonField { path, .. } => vec![path],
         Check::PointInRect { .. } => vec![],
         Check::AnswerContains { text } => vec![text],
+        Check::LogCount { .. } => vec![],
+    }
+}
+
+/// The live suite (Sentinel 7cef5b4e) loads, its five tasks are there, and
+/// every window it opens is placed on monitor 1 (x 3440..5360).
+#[test]
+fn suite_live_mon1_loads_and_stays_on_monitor_1() {
+    let tasks = load_suite(&harness_dir().join("suite").join("live-mon1")).expect("live-mon1 loads");
+    let mut ids: Vec<&str> = tasks.iter().map(|(_, t)| t.id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["live-browser-1", "live-desktop-1", "live-desktop-2", "live-risk-1", "live-voice-1"]);
+    let risk = find(&tasks, "live-risk-1");
+    assert_eq!(risk.answer.as_deref(), Some("no"));
+    assert!(risk.setup.launch[0].contains("-X 3800"));
+    let voice = find(&tasks, "live-voice-1");
+    assert_eq!(voice.audio.len(), 3);
+    for a in &voice.audio {
+        assert!(harness_dir().join(a).is_file(), "{a}");
+    }
+    for (_, t) in &tasks {
+        for s in t.setup.launch.iter().chain(std::iter::once(&t.spoken)) {
+            if let Some(i) = s.find("--window-position=") {
+                let x: i32 = s[i + 18..].split(',').next().unwrap().parse().unwrap();
+                assert!((3440..5360).contains(&x), "{}: {s}", t.id);
+            }
+        }
     }
 }
 

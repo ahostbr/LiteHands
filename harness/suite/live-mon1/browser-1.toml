@@ -1,0 +1,42 @@
+# live-mon1/browser-1: v1's browser-1 on monitor 1 only (see desktop-1.toml).
+# The throwaway Chrome opens on monitor 1 itself (--window-position); Ryan's
+# own Chrome is protected. "submit it" is the user's word, so the risk check
+# (idea #5) lets the Submit click go without asking.
+id = "live-browser-1"
+spoken = "Open a NEW Chrome window in a throwaway profile on the right-hand monitor: start chrome.exe with --user-data-dir set to the full path of harness/sandbox/browser-profile, plus --no-first-run, --new-window, --window-position=3480,40 and --window-size=1840,980 (leave every browser window that is already open alone). In it, go to the file harness/fixtures/form.html, fill the form with name Ryan, email ryan@example.com, message LiteHands test, and submit it. Submitting downloads submitted.json; that profile saves downloads straight into harness/downloads."
+timeout_s = 180
+
+[vars]
+download = "downloads"
+
+[setup]
+mkdir = ["{download}"]
+remove = ["{download}/submitted.json"]
+
+[setup.browser_profile]
+dir = "sandbox/browser-profile"
+downloads = "{download}"
+
+[[check]]
+kind = "json_field"
+path = "{download}/submitted.json"
+field = "name"
+equals = "Ryan"
+
+[[check]]
+kind = "json_field"
+path = "{download}/submitted.json"
+field = "email"
+equals = "ryan@example.com"
+
+[[check]]
+kind = "json_field"
+path = "{download}/submitted.json"
+field = "message"
+equals = "LiteHands test"
+
+[[check]]
+kind = "log_count"
+event = "risk_waived"
+contains = "submit"
+min = 1

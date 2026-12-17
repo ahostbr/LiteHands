@@ -97,6 +97,21 @@ pub fn enumerate() -> Result<Layout, String> {
     Ok(Layout::from_monitors(collect.monitors))
 }
 
+/// The monitors LiteHands may use: every one, or during a live run limited
+/// to one area ([`crate::monitors::only_area`], Ryan 2026-12-17 via Sentinel
+/// 7cef5b4e: "keep it on mon1") only those whose centre lies in it. What
+/// the model sees, the stream and the overlay all come from here.
+pub fn enumerate_run() -> Result<Layout, String> {
+    let mut layout = enumerate()?;
+    if let Some(area) = crate::monitors::only_area()? {
+        layout.retain(|m| crate::monitors::area_contains(area, m.left + m.width as i32 / 2, m.top + m.height as i32 / 2));
+        if layout.is_empty() {
+            return Err(format!("no monitor is inside {}={area:?}", crate::monitors::ONLY_AREA_ENV));
+        }
+    }
+    Ok(layout)
+}
+
 /// One RGBA frame of `monitor` at its native virtual-desktop size.
 pub fn capture_monitor(monitor: &crate::monitors::Monitor) -> Result<Vec<u8>, String> {
     let (w, h) = (monitor.width, monitor.height);

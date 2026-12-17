@@ -52,6 +52,7 @@ fn real_main() -> Result<i32, String> {
     let mut break_panic = false;
     let mut baseline_path: Option<PathBuf> = None;
     let mut protect_windows = true;
+    let mut only_area: Option<[i32; 4]> = None;
 
     let rest = &args[1..];
     let mut i = 0;
@@ -67,6 +68,7 @@ fn real_main() -> Result<i32, String> {
                 i += 1;
                 continue;
             }
+            "--only-area" => only_area = Some(lh_act::lh_perceive::monitors::parse_area(&value("--only-area")?)?),
             "--suite" => suite = Some(value("--suite")?),
             "--app" => app = Some(value("--app")?),
             "--root" => root = PathBuf::from(value("--root")?),
@@ -125,7 +127,11 @@ fn real_main() -> Result<i32, String> {
         timeout_override: timeout,
         break_panic,
         protect_windows,
+        only_area,
     };
+    if only_area.is_some() && !protect_windows {
+        return Err("--only-area needs the window guard".into());
+    }
 
     let outcome = runner::run_suite(&opts)?;
 
@@ -137,6 +143,12 @@ fn real_main() -> Result<i32, String> {
         }
         for line in &task.cleanup {
             println!("  cleanup: {line}");
+        }
+        if opts.only_area.is_some() {
+            println!("  live: skipped steps={} human pauses={} latency={:?} ms", task.skipped_steps, task.human_pauses, task.latency_ms);
+            for line in &task.live {
+                println!("  live: {line}");
+            }
         }
         let sc = &task.screen_checks;
         if sc.near + sc.elsewhere + sc.none + sc.stale_refused + sc.repeat_refused + sc.skipped > 0 {
@@ -235,6 +247,7 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
         "repeat": opts.repeat,
         "break_panic": opts.break_panic,
         "break_violation": outcome.break_violation,
+        "only_area": opts.only_area,
         "protected_windows": outcome.protected_count,
         "protected_list": outcome.protected_list,
         "protected_closed": outcome.protected_closed,
@@ -254,6 +267,7 @@ fn write_receipt(opts: &Options, outcome: &runner::RunOutcome, suite: &str) -> R
 
 fn usage() -> String {
     "usage: harness run --suite <name|dir> [--app <path>] [--break panic] [--repeat <n>] [--no-window-guard]\n\
+     \x20          [--only-area <left,top,right,bottom>]   (a live run limited to one monitor)\n\
      \x20          [--timeout <s>] [--root <dir>] [--log-dir <dir>] [--receipts <dir>]\n\
      \x20          [--baseline <file>]\n\
      \n\

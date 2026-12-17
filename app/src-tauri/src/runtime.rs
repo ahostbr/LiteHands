@@ -204,7 +204,7 @@ fn cloud_endpoint(s: &AppSettings) -> Option<String> {
 /// RUNTIME ONLY: a fresh screenshot of every monitor, downscaled to long
 /// side 1280 (`lh_perceive::idle`), with the monitor it shows.
 pub fn capture_shots() -> Result<Vec<Shot>, String> {
-    let layout = lh_perceive::capture::enumerate()?;
+    let layout = lh_perceive::capture::enumerate_run()?;
     layout.monitors().iter().map(shot_of).collect()
 }
 
@@ -288,7 +288,7 @@ impl DesktopMotion {
 
 impl lh_agent::motion::Motion for DesktopMotion {
     fn begin(&self, task_id: &str) -> Result<(), String> {
-        let layout = lh_perceive::capture::enumerate()?;
+        let layout = lh_perceive::capture::enumerate_run()?;
         let started = std::time::Instant::now();
         let rec = Arc::new(lh_perceive::stream::Recorder::start(layout.monitors(), STREAM_FPS));
         let ready = rec.ready(STREAM_READY);
@@ -566,6 +566,62 @@ fn voice_loop(
 pub struct Script {
     pub id: String,
     pub spoken: String,
+    /// Spoken WAVs (relative to `harness/`) played into the voice session
+    /// instead of running `spoken` through the model (idea #4, live).
+    #[serde(default)]
+    pub audio: Vec<String>,
+}
+
+/// Live runs (`LITEHANDS_ONLY_AREA`): a window the run opens lands where
+/// Windows puts it, often the primary monitor. Every 30 ms this moves each
+/// NEW captioned window that sits off the area onto it, without activating
+/// it. Only windows of processes started after the app (or explorer.exe,
+/// which hosts every folder window), never one of the app's own, never a
+/// protected one, and never one that appeared within 2 s of the user's own
+/// input (it may be theirs). Each move is logged `window_moved`.
+#[cfg(windows)]
+pub fn start_window_mover(log: Arc<Log>, area: [i32; 4], watch: Arc<lh_act::human::HumanWatch>) {
+    use lh_act::guard::live;
+    let started = lh_log::unix_now_millis() - 2_000;
+    let initial: std::collections::HashSet<isize> = lh_act::guard::window_facts().iter().map(|w| w.hwnd).collect();
+    let me = std::process::id();
+    let _ = std::thread::Builder::new().name("lh-mover".into()).spawn(move || {
+        let mut tries: HashMap<isize, u8> = HashMap::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(30));
+            for w in lh_act::guard::window_facts() {
+                if initial.contains(&w.hwnd) || w.pid == me || tries.get(&w.hwnd).is_some_and(|n| *n >= 3) {
+                    continue;
+                }
+                let (style, ex) = live::styles(w.hwnd);
+                const WS_CAPTION: u32 = 0x00C0_0000;
+                const WS_EX_TOOLWINDOW: u32 = 0x80;
+                if style & WS_CAPTION != WS_CAPTION || ex & WS_EX_TOOLWINDOW != 0 {
+                    continue;
+                }
+                let Some(r) = live::rect(w.hwnd) else { continue };
+                if lh_perceive::monitors::area_contains(area, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2) {
+                    continue;
+                }
+                let run_process = w.process == "explorer.exe" || live::process_started_ms(w.pid).is_some_and(|t| t >= started);
+                if !run_process {
+                    continue;
+                }
+                if watch.since_human().is_some_and(|d| d < Duration::from_secs(2)) {
+                    *tries.entry(w.hwnd).or_default() = 3; // maybe the user's: never touch it
+                    let _ = log.emit(Stage::Task, "window_not_moved", json!({ "hwnd": w.hwnd, "title": w.title, "process": w.process, "reason": "user input in the last 2 s" }));
+                    continue;
+                }
+                *tries.entry(w.hwnd).or_default() += 1;
+                let ok = live::move_into(w.hwnd, area);
+                let _ = log.emit(
+                    Stage::Task,
+                    "window_moved",
+                    json!({ "hwnd": w.hwnd, "title": w.title, "process": w.process, "from": r, "to": live::rect(w.hwnd), "ok": ok }),
+                );
+            }
+        }
+    });
 }
 
 pub fn parse_script(text: &str) -> Result<Script, String> {
@@ -1040,7 +1096,7 @@ impl Runtime {
                         std::thread::sleep(Duration::from_millis(FRAME_INTERVAL_MS));
                         continue;
                     }
-                    match lh_perceive::capture::enumerate() {
+                    match lh_perceive::capture::enumerate_run() {
                         Ok(layout) => frames.refresh_from_layout(&layout),
                         Err(e) => {
                             let _ = log.emit(

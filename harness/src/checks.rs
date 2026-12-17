@@ -109,6 +109,18 @@ pub fn evaluate(check: &Check, root: &Path, vars: &std::collections::BTreeMap<St
                 Err(e) => Err(e),
             }
         }
+        Check::LogCount { event, contains, min, max } => {
+            let n = entries
+                .iter()
+                .filter(|e| &e.event == event && contains.as_ref().is_none_or(|c| e.data.to_string().contains(c.as_str())))
+                .count();
+            let what = format!("{n} {event} line(s){}", contains.as_ref().map(|c| format!(" holding {c:?}")).unwrap_or_default());
+            if min.is_some_and(|m| n < m) || max.is_some_and(|m| n > m) {
+                Err(format!("{what}; expected {}..{}", min.unwrap_or(0), max.map(|m| m.to_string()).unwrap_or_default()))
+            } else {
+                Ok(what)
+            }
+        }
     };
     match result {
         Ok(detail) => CheckReport { kind, ok: true, detail },

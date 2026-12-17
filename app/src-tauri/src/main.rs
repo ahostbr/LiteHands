@@ -128,7 +128,14 @@ fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
     // Harness runs protect the windows that were open before the run.
     match lh_act::guard::ProtectedWindows::from_env() {
         Ok(Some(guard)) => {
-            let _ = log.emit(lh_log::Stage::Task, "protected_windows", serde_json::json!({ "count": guard.len() }));
+            let _ = log.emit(lh_log::Stage::Task, "protected_windows", serde_json::json!({ "count": guard.len(), "only_area": guard.area() }));
+            // A live run beside the user (Sentinel 7cef5b4e): their input
+            // pauses it, and the windows it opens are moved onto its monitor.
+            if let Some(area) = guard.area() {
+                let watch = lh_act::human::HumanWatch::start();
+                rt.runner.set_human_watch(watch.clone());
+                litehands_app_lib::runtime::start_window_mover(log.clone(), area, watch);
+            }
             rt.runner.set_guard(Arc::new(guard));
         }
         Ok(None) => {}
@@ -139,20 +146,32 @@ fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
         }
     }
     let safety = rt.safety.clone();
+    let runner = rt.runner.clone();
+    let answer_log = log.clone();
     let _ = std::thread::Builder::new().name("lh-stdin".into()).spawn(move || {
         for line in std::io::stdin().lines() {
-            match line {
-                Ok(line) if line.trim() == "panic" => {
+            match line.as_deref().map(str::trim) {
+                Ok("panic") => {
                     let _ = safety.halt("panic (stdin)");
+                }
+                // The harness answers an action waiting for a yes.
+                Ok(a @ ("yes" | "no")) => {
+                    if let Err(e) = runner.answer(None, a == "yes") {
+                        let _ = answer_log.emit(lh_log::Stage::Task, "answer_unused", serde_json::json!({ "error": e }));
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
             }
         }
     });
+    if !script.audio.is_empty() {
+        let root = std::env::current_dir().unwrap_or_default();
+        return if litehands_app_lib::probe::run_audio_script(rt, log, &script.id, &root, &script.audio) { 0 } else { 1 };
+    }
     let _ = log.speech_end(&script.spoken);
     // Headless has no thumbnail loop to wait for: take the screens now.
-    match lh_perceive::capture::enumerate() {
+    match lh_perceive::capture::enumerate_run() {
         Ok(layout) => rt.frames.refresh_from_layout(&layout),
         Err(e) => {
             let _ = log.emit(lh_log::Stage::Perceive, "capture_error", serde_json::json!({ "error": e }));

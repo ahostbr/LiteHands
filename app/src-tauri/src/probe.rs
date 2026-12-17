@@ -762,9 +762,9 @@ pub fn run_ab_probe(root: &Path, n: usize, arms: &[Arm], base_url: &str, log: &A
                 }
             }
         }
-        if !input.names().is_empty() {
-            return Err(format!("the model tried input during the A/B (recorded, not sent): {:?}", input.names()));
-        }
+        // Input the model tried is recorded, never sent: noted in the receipt.
+        // (Before, it failed the probe AFTER all runs and lost their receipt:
+        // the 2026-12-17 02:32 run, recovered from the app log.)
         let summary = ab_summary(&runs, arms);
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         let receipt = json!({
@@ -776,6 +776,7 @@ pub fn run_ab_probe(root: &Path, n: usize, arms: &[Arm], base_url: &str, log: &A
             "n_per_arm_per_task": n,
             "arms": arms.iter().map(|a| json!({ "name": a.name, "mode": a.vision.mode.as_str(), "max_frames": a.vision.max_frames, "stream": a.stream })).collect::<Vec<_>>(),
             "tasks": AB_TASKS.iter().map(|(t, s)| json!({ "id": t, "spoken": s })).collect::<Vec<_>>(),
+            "recorded_input": input.names(),
             "summary": summary,
             "runs": runs,
             "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -1234,6 +1235,97 @@ pub fn voice_summary(runs: &[Value], arms: &[&str]) -> Value {
     Value::Object(out)
 }
 
+/// Replies are not spoken: no sound leaves a probe or a live audio task.
+pub struct Mute;
+impl lh_voice::tts::TtsBackend for Mute {
+    fn dispatch(&self, _chunk: &str) -> lh_voice::tts::TtsDispatch {
+        lh_voice::tts::TtsDispatch::Spoken
+    }
+    fn stop_playback(&self) {}
+    fn playing(&self) -> bool {
+        false
+    }
+}
+
+/// 300 ms of silence, the phrase, a second of silence, into `session` as a
+/// microphone would deliver them: 30 ms frames, each on its own 30 ms tick.
+pub fn play_realtime(session: &mut lh_voice::session::Session, samples: &[i16]) {
+    let mut audio = vec![0i16; 4_800];
+    audio.extend_from_slice(samples);
+    audio.extend(std::iter::repeat_n(0i16, 16_000));
+    let t0 = Instant::now();
+    for (f, frame) in audio.chunks(480).enumerate() {
+        let due = t0 + Duration::from_millis(30 * f as u64);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        session.feed(frame);
+    }
+}
+
+/// A live audio task (`--script` with `audio`): each WAV is played into a
+/// voice session wired to the app (the lane on, early transcription on, as
+/// the app runs), with REAL input, guarded like any task. Logs `task_start`
+/// and `task_end` for the harness; the outcome is `completed` when every
+/// phrase's local action ran.
+pub fn run_audio_script(rt: &Arc<crate::runtime::Runtime>, log: &Arc<Log>, task_id: &str, root: &Path, files: &[String]) -> bool {
+    use lh_voice::session::{Session, TurnSink};
+    let started = Instant::now();
+    let _ = log.emit_task(task_id, Stage::Task, "task_start", json!({ "audio": files }));
+    let sink = Arc::new(crate::runtime::VoiceSink { rt: rt.clone(), local_lane: true }) as Arc<dyn TurnSink>;
+    let stt = Arc::new(lh_voice::stt::WhisperCpp::new()) as Arc<dyn lh_voice::stt::SttTransport>;
+    let mut session = Session::new(
+        log.clone(),
+        rt.safety.clone(),
+        lh_voice::modes::VoiceSettings::default(),
+        stt,
+        Arc::new(Mute),
+        sink,
+        lh_voice::session::ptt_never(),
+    );
+    let mut done_ok = 0;
+    for f in files {
+        let samples = match std::fs::read(root.join("harness").join(f)).map_err(|e| e.to_string()).and_then(|b| lh_voice::wav::read_wav(&b)) {
+            Ok(w) if w.sample_rate == 16_000 => w.to_mono(),
+            Ok(w) => {
+                let _ = log.emit_task(task_id, Stage::Task, "audio_error", json!({ "file": f, "error": format!("{} Hz, not 16 kHz", w.sample_rate) }));
+                continue;
+            }
+            Err(e) => {
+                let _ = log.emit_task(task_id, Stage::Task, "audio_error", json!({ "file": f, "error": e }));
+                continue;
+            }
+        };
+        let mark = std::fs::read_to_string(log.path()).map(|t| t.len()).unwrap_or(0);
+        play_realtime(&mut session, &samples);
+        // The lane acts on its own thread: wait for its local_done.
+        let until = Instant::now() + Duration::from_secs(20);
+        let ok = loop {
+            let text = std::fs::read_to_string(log.path()).unwrap_or_default();
+            let done = text.get(mark..).unwrap_or("").lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|l| l["event"] == "local_done");
+            if let Some(d) = done {
+                break d["data"]["ok"] == true;
+            }
+            if Instant::now() > until || rt.safety.is_halted() {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = log.emit_task(task_id, Stage::Task, "audio_phrase", json!({ "file": f, "ok": ok }));
+        if ok {
+            done_ok += 1;
+        }
+    }
+    let completed = done_ok == files.len();
+    let _ = log.emit_task(
+        task_id,
+        Stage::Task,
+        "task_end",
+        json!({ "outcome": if completed { "completed" } else { "failed" }, "duration_ms": started.elapsed().as_millis() as u64, "phrases_ok": done_ok }),
+    );
+    completed
+}
+
 /// RUNTIME ONLY: idea #4's measure, ms from the end of speech to the action
 /// (Sentinel 2ae93b47). Each spoken fixture plus a second of silence is fed
 /// in real time (30 ms frames on a 30 ms clock) into a real voice `Session`:
@@ -1247,19 +1339,7 @@ pub fn run_voice_probe(root: &Path, n: usize, arms: &[&str], base_url: &str, log
     use lh_voice::modes::VoiceSettings;
     use lh_voice::session::{Session, TurnSink};
     use lh_voice::stt::{SttTransport, WhisperCpp};
-    use lh_voice::tts::{TtsBackend, TtsDispatch};
-
-    /// Replies are not spoken: no sound leaves the probe.
-    struct Mute;
-    impl TtsBackend for Mute {
-        fn dispatch(&self, _chunk: &str) -> TtsDispatch {
-            TtsDispatch::Spoken
-        }
-        fn stop_playback(&self) {}
-        fn playing(&self) -> bool {
-            false
-        }
-    }
+    use lh_voice::tts::TtsBackend;
 
     for a in arms {
         if !VOICE_ARMS.contains(a) {
@@ -1313,19 +1393,7 @@ pub fn run_voice_probe(root: &Path, n: usize, arms: &[&str], base_url: &str, log
                     let idx = (i + pi + k) % sessions.len();
                     let arm = sessions[idx].0;
                     let mark = std::fs::read_to_string(vlog.path()).map(|t| t.len()).unwrap_or(0);
-                    // 300 ms of silence, the phrase, a second of silence: in
-                    // 30 ms frames, each on its own 30 ms tick.
-                    let mut audio = vec![0i16; 4_800];
-                    audio.extend_from_slice(samples);
-                    audio.extend(std::iter::repeat_n(0i16, 16_000));
-                    let t0 = Instant::now();
-                    for (f, frame) in audio.chunks(480).enumerate() {
-                        let due = t0 + Duration::from_millis(30 * f as u64);
-                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                            std::thread::sleep(wait);
-                        }
-                        sessions[idx].1.feed(frame);
-                    }
+                    play_realtime(&mut sessions[idx].1, samples);
                     // Wait for the action, then for the work to end, so the
                     // next phrase starts on an idle runtime.
                     let until = Instant::now() + Duration::from_secs(if arm == "model" { 90 } else { 15 });
