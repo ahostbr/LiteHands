@@ -154,6 +154,10 @@ function onEntry(e: LogEntry): void {
     case "task_rejected":
       actionLine(`task refused: ${String(e.data["error"] ?? "")}`, "err");
       break;
+    // Video was asked for and could not be had: never silent.
+    case "video_off":
+      actionLine(String(e.data["line"] ?? `video OFF: ${String(e.data["reason"] ?? "")}`), "err");
+      break;
     case "halt":
       renderStatus(true);
       renderPending(null);

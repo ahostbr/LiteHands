@@ -1066,3 +1066,27 @@ fn base64_of(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
+#[test]
+fn a_refused_clip_turns_video_off_loudly_and_the_turn_goes_again_with_pictures() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![tool_call(0, "c1", "point", r#"{"monitor": 0, "x": 10, "y": 20}"#), turn_end(StopReason::ToolUse)],
+            vec![Event::Error { message: "OpenAI-compatible server request refused (HTTP 400)".into() }],
+            vec![Event::TextDelta { text: "done".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let motion = FakeMotion::new("refused");
+    let m = motion.clone();
+    let h = harness_with("motion-refused", primary, Mode::Auto, |l| l.with_motion(m));
+    assert_eq!(h.loop_.run_task(h.input("point")).unwrap(), TaskOutcome::Completed { text: "done".into() });
+    let reqs = received.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "the refused turn went again once");
+    let videos = |r: &ChatRequest| -> usize { r.messages.iter().map(|m| kinds(m).iter().filter(|k| **k == "video").count()).sum() };
+    assert_eq!((videos(&reqs[1]), videos(&reqs[2])), (1, 0), "the retry carries pictures only");
+    let text = h.log_text();
+    assert!(text.contains("\"video_off\"") && text.contains("video OFF: the model server refused"), "{text}");
+    let _ = std::fs::remove_dir_all(&motion.dir);
+    h.cleanup();
+}

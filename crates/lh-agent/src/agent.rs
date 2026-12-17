@@ -410,8 +410,8 @@ impl AgentLoop {
         if self.safety.is_halted() {
             return Ok(self.finish(task_id, start_ms, 0, TaskOutcome::Halted));
         }
-        let model = match self.model_id() {
-            Ok(model) => model,
+        let (model, server_video) = match self.model_id() {
+            Ok(m) => m,
             Err(reason) => return Ok(self.finish(task_id, start_ms, 0, TaskOutcome::Failed { reason })),
         };
 
@@ -422,7 +422,7 @@ impl AgentLoop {
         // first one too: on a monitor whose colour pipeline differs between
         // duplication and BitBlt (measured on this box, 828b748) a mix
         // would read as change everywhere.
-        let media = self.begin_media(task_id);
+        let mut media = self.begin_media(task_id, server_video);
         let first_shots = match (media.streaming, &self.motion) {
             (true, Some(m)) => match m.shots() {
                 Ok(s) if !s.is_empty() => s,
@@ -533,6 +533,7 @@ impl AgentLoop {
             let mut calls: BTreeMap<usize, (Option<String>, Option<String>, String)> = BTreeMap::new();
             let mut stop: Option<StopReason> = None;
             let mut usage = None;
+            let mut refused: Option<String> = None;
             for ev in events {
                 match ev {
                     Event::TextDelta { text: t } => text.push_str(&t),
@@ -552,9 +553,30 @@ impl AgentLoop {
                         usage = u;
                     }
                     Event::Error { message } => {
+                        // A request with clips that fails before any tool ran:
+                        // the server may not take video (its FFmpeg, its
+                        // policy). Video goes off and the turn goes again with
+                        // pictures only, once.
+                        let carried_video =
+                            messages.iter().any(|m| m.content.iter().any(|p| matches!(p, ContentPart::VideoUrl { .. })));
+                        if carried_video && early.is_empty() && media.video.is_ok() {
+                            refused = Some(message);
+                            break;
+                        }
                         return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Failed { reason: message }));
                     }
                 }
+            }
+            if let Some(message) = refused {
+                let reason = format!("the model server refused the request with video: {message}");
+                self.video_off(task_id, &reason);
+                media.video = Err(reason);
+                for part in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+                    if matches!(part, ContentPart::VideoUrl { .. }) {
+                        *part = ContentPart::Text { text: "[video not available: the server refused it]".into() };
+                    }
+                }
+                continue;
             }
 
             let Some(stop_reason) = stop else {
@@ -771,7 +793,7 @@ impl AgentLoop {
     }
 
     /// Start the task's stream and decide whether its turns carry video.
-    fn begin_media(&self, task_id: &str) -> Media {
+    fn begin_media(&self, task_id: &str, server_video: Option<bool>) -> Media {
         let vision = *self.vision.lock().unwrap();
         let Some(m) = &self.motion else {
             return Media { streaming: false, video: Err("no stream on this desktop".into()), max_frames: vision.max_frames };
@@ -793,19 +815,34 @@ impl AgentLoop {
             Err("no stream: the task works from screenshots".into())
         } else if !backend.capabilities().video {
             Err(format!("the {} backend does not take video (Caps.video is false)", backend.name()))
+        } else if server_video == Some(false) {
+            Err("the model server says it reads no video (GET /v1/models: video false; Basalt finds no FFmpeg)".into())
         } else {
             m.clips_ready()
         };
-        let _ = match &video {
-            Ok(()) => self.log.emit_task(
-                task_id,
-                Stage::Perceive,
-                "video_on",
-                json!({ "backend": backend.name(), "max_frames": vision.max_frames }),
-            ),
-            Err(reason) => self.log.emit_task(task_id, Stage::Perceive, "video_off", json!({ "reason": reason })),
-        };
+        match &video {
+            Ok(()) => {
+                let _ = self.log.emit_task(
+                    task_id,
+                    Stage::Perceive,
+                    "video_on",
+                    json!({ "backend": backend.name(), "max_frames": vision.max_frames, "server_says": server_video }),
+                );
+            }
+            Err(reason) => self.video_off(task_id, reason),
+        }
         Media { streaming, video, max_frames: vision.max_frames }
+    }
+
+    /// Video is off for this task although the setting asks for it: never
+    /// silent (Sentinel bf7f3250 item 3). The UI's action log shows the line.
+    fn video_off(&self, task_id: &str, reason: &str) {
+        let _ = self.log.emit_task(
+            task_id,
+            Stage::Perceive,
+            "video_off",
+            json!({ "reason": reason, "line": format!("video OFF: {reason}") }),
+        );
     }
 
     /// New pictures after a round, once the screen has settled for
@@ -840,10 +877,12 @@ impl AgentLoop {
         }
     }
 
-    fn model_id(&self) -> Result<String, String> {
+    /// The model id for the requests, and the server's word on video when
+    /// it gives one.
+    fn model_id(&self) -> Result<(String, Option<bool>), String> {
         match &self.model {
-            ModelChoice::Named(model) => Ok(model.clone()),
-            ModelChoice::Served { base_url } => self.runtime.block_on(served_model(base_url)),
+            ModelChoice::Named(model) => Ok((model.clone(), None)),
+            ModelChoice::Served { base_url } => self.runtime.block_on(served_model(base_url)).map(|s| (s.id, s.video)),
         }
     }
 
@@ -955,7 +994,7 @@ pub fn ask_once(
     rt.block_on(async {
         let model = match model {
             ModelChoice::Named(m) => m.clone(),
-            ModelChoice::Served { base_url } => served_model(base_url).await?,
+            ModelChoice::Served { base_url } => served_model(base_url).await?.id,
         };
         let req = ChatRequest {
             turn_id: Some(TurnId::next()),
@@ -996,9 +1035,18 @@ pub fn ask_once(
     })
 }
 
-/// The id of the model a one-model server has loaded: the first entry of
+/// What a one-model server says of its model at `GET {base}/v1/models`.
+struct Served {
+    id: String,
+    /// The server's own word on video: Basalt's `basalt.video` (false when
+    /// it found no FFmpeg at start), else whether `input_modalities` lists
+    /// video. `None` when it says neither.
+    video: Option<bool>,
+}
+
+/// The model a one-model server has loaded: the first entry of
 /// `GET {base}/v1/models`. Never loads anything; a GET only reads.
-async fn served_model(base_url: &str) -> Result<String, String> {
+async fn served_model(base_url: &str) -> Result<Served, String> {
     let trimmed = base_url.trim_end_matches('/');
     let url = if trimmed.ends_with("/v1") { format!("{trimmed}/models") } else { format!("{trimmed}/v1/models") };
     let client = reqwest::Client::builder()
@@ -1012,10 +1060,12 @@ async fn served_model(base_url: &str) -> Result<String, String> {
         .map_err(|e| format!("the model server at {base_url} does not answer: {e}"))?;
     let body: serde_json::Value =
         reply.json().await.map_err(|e| format!("{url} sent something that is not JSON: {e}"))?;
-    body["data"][0]["id"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("{url} lists no model"))
+    let first = &body["data"][0];
+    let id = first["id"].as_str().map(str::to_string).ok_or_else(|| format!("{url} lists no model"))?;
+    let video = first["basalt"]["video"].as_bool().or_else(|| {
+        first["architecture"]["input_modalities"].as_array().map(|m| m.iter().any(|v| v == "video"))
+    });
+    Ok(Served { id, video })
 }
 
 #[cfg(test)]
@@ -1128,15 +1178,21 @@ mod tests {
     fn served_model_reads_the_loaded_id() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let base = serve_once(r#"{"object":"list","data":[{"id":"Qwen4-35B-A3B-NVFP4-070-mtp1207"}]}"#);
-        assert_eq!(rt.block_on(served_model(&base)).unwrap(), "Qwen4-35B-A3B-NVFP4-070-mtp1207");
+        let s = rt.block_on(served_model(&base)).unwrap();
+        assert_eq!((s.id.as_str(), s.video), ("Qwen4-35B-A3B-NVFP4-070-mtp1207", None));
+        // Basalt's own word on video (0.8.0, 2026-12-17), and the generic one.
+        let basalt = serve_once(r#"{"data":[{"id":"q","basalt":{"video":false},"architecture":{"input_modalities":["text","image","video"]}}]}"#);
+        assert_eq!(rt.block_on(served_model(&basalt)).unwrap().video, Some(false), "basalt.video wins");
+        let generic = serve_once(r#"{"data":[{"id":"q","architecture":{"input_modalities":["text","image"]}}]}"#);
+        assert_eq!(rt.block_on(served_model(&generic)).unwrap().video, Some(false));
         let empty = serve_once(r#"{"object":"list","data":[]}"#);
-        assert!(rt.block_on(served_model(&format!("{empty}/v1"))).unwrap_err().contains("lists no model"));
+        assert!(rt.block_on(served_model(&format!("{empty}/v1"))).err().unwrap().contains("lists no model"));
         // A closed port: an error that says so, quickly.
         let closed = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let err = rt.block_on(served_model(&format!("http://127.0.0.1:{closed}"))).unwrap_err();
+        let err = rt.block_on(served_model(&format!("http://127.0.0.1:{closed}"))).err().unwrap();
         assert!(err.contains("does not answer"), "{err}");
     }
 }
