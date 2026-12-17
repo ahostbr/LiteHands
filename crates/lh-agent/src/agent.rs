@@ -47,7 +47,10 @@ use crate::controls::{self, Listed};
 use crate::motion::{self, Motion, Vision, VisionSettings};
 
 /// Frames the server samples from a clip unless the settings say otherwise.
-pub const DEFAULT_CLIP_FRAMES: u32 = 30;
+/// 8: the fastest video arm at p50 AND p90 on both A/B tasks, and the most
+/// accurate (A/B 2026-12-17, receipt
+/// harness/receipts/2026-12-17T03-15-00Z-probe-ab-recovered.json).
+pub const DEFAULT_CLIP_FRAMES: u32 = 8;
 use crate::verify::{Probe, Verifier};
 
 /// One monitor's screenshot as the model is sent it.
