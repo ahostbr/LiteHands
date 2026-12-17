@@ -847,6 +847,65 @@ fn a_click_on_a_spot_that_changed_is_refused() {
     h.cleanup();
 }
 
+/// Idea #1: the controls list reaches the model, and a click by element
+/// number lands on that control's centre.
+struct DesktopWithControls;
+
+impl lh_agent::verify::Probe for DesktopWithControls {
+    fn gray(&self, m: &Monitor, w: u32, h: u32) -> Result<lh_act::lh_perceive::change::Gray, String> {
+        StillDesktop { menu_open: false }.gray(m, w, h)
+    }
+    fn caret(&self) -> Option<lh_agent::verify::Area> {
+        None
+    }
+    fn foreground(&self) -> Option<lh_agent::verify::Area> {
+        StillDesktop { menu_open: false }.foreground()
+    }
+    fn controls(&self) -> Option<Result<lh_act::lh_perceive::targets::Controls, String>> {
+        let ok = lh_act::lh_perceive::targets::Control {
+            role: "button",
+            name: "OK".into(),
+            value: None,
+            checked: None,
+            focused: false,
+            left: 70,
+            top: 20,
+            right: 90,
+            bottom: 30,
+        };
+        Some(Ok(lh_act::lh_perceive::targets::Controls { window: "Dialog".into(), items: vec![ok], ..Default::default() }))
+    }
+}
+
+#[test]
+fn a_click_by_element_number_lands_on_the_control() {
+    let primary = ScriptedBackend::new(
+        "primary",
+        vec![
+            vec![tool_call(0, "c1", "click", r#"{"element": 0}"#), turn_end(StopReason::ToolUse)],
+            vec![tool_call(0, "c2", "click", r#"{"element": 7}"#), turn_end(StopReason::ToolUse)],
+            vec![Event::TextDelta { text: "pressed OK".into() }, turn_end(StopReason::EndTurn)],
+        ],
+    );
+    let received = primary.received.clone();
+    let h = harness_with("element", primary, Mode::Auto, |l| l.with_probe(Arc::new(DesktopWithControls)));
+    let input = TaskInput { shots: vec![seen_shot()], ..h.input("press OK") };
+    assert_eq!(h.loop_.run_task(input).unwrap(), TaskOutcome::Completed { text: "pressed OK".into() });
+    assert_eq!(moves(&h.input_backend), vec![(80, 25)], "one click, on the button's centre");
+    let reqs = received.lock().unwrap();
+    let first_user: String = reqs[0]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| m.content.iter().filter_map(|p| p.to_text()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(first_user.contains("[0] button \"OK\" at monitor 0 (80, 25)"), "{first_user}");
+    assert!(tool_text(&reqs[2], "c2").contains("element 7 is not in the latest controls list"));
+    assert!(h.log_text().contains("\"controls\""));
+    h.cleanup();
+}
+
 // ---------------------------------------------------------------------------
 // Message content helper (test-local; the WS0 Message has no to_text)
 // ---------------------------------------------------------------------------

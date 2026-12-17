@@ -156,7 +156,8 @@ fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
     let root = std::env::current_dir().unwrap_or_default();
     let result = match name {
         "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, log),
-        other => Err(format!("unknown probe {other:?} (change)")),
+        "controls" => litehands_app_lib::probe::run_controls_probe(&root, log),
+        other => Err(format!("unknown probe {other:?} (change, controls)")),
     };
     match result {
         Ok(path) => {

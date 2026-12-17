@@ -19,6 +19,16 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# UI Automation (idea #1: the foreground window's controls). COM interfaces
+# are in `windows`, not `windows-sys`; the same version lh-voice already uses.
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

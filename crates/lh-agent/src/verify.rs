@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use lh_act::lh_perceive::change::{self, Gray, Mask, Rect, Verdict};
 use lh_act::lh_perceive::monitors::Monitor;
+use lh_act::lh_perceive::targets::Controls;
 use lh_act::safety::Safety;
 use lh_log::{Log, Stage};
 use litetui_backends::request::ToolCall;
@@ -48,6 +49,11 @@ pub trait Probe: Send + Sync {
     fn caret(&self) -> Option<Area>;
     /// The foreground window.
     fn foreground(&self) -> Option<Area>;
+    /// The foreground window's controls (idea #1). `None` when this desktop
+    /// has no reader for them.
+    fn controls(&self) -> Option<Result<Controls, String>> {
+        None
+    }
 }
 
 /// Half-size of the region around a click that counts as "where it acted".

@@ -67,7 +67,6 @@ fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 /// The fixed tool set the model can call (T5.1 / WS3).
 pub fn tool_specs() -> Vec<ToolSpec> {
-    let button = json!({ "button": { "type": "string", "enum": ["left", "right", "middle"] } });
     vec![
         spec(
             "point",
@@ -75,8 +74,21 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             place_props(json!({})),
             &["monitor", "x", "y"],
         ),
-        spec("click", "Click at a point. button defaults to left.", place_props(button.clone()), &["monitor", "x", "y"]),
-        spec("double_click", "Double-click at a point with the left button.", place_props(json!({})), &["monitor", "x", "y"]),
+        spec(
+            "click",
+            "Click a control from the controls list by its number (element), or a point (monitor, x, y). button defaults to left.",
+            place_props(json!({
+                "element": { "type": "integer", "description": "A number from the latest controls list." },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+            })),
+            &[],
+        ),
+        spec(
+            "double_click",
+            "Double-click with the left button: a control by its number (element), or a point (monitor, x, y).",
+            place_props(json!({ "element": { "type": "integer", "description": "A number from the latest controls list." } })),
+            &[],
+        ),
         spec(
             "drag",
             "Press at x, y, move to to_x, to_y on the same monitor, release.",

@@ -207,7 +207,15 @@ impl Probe for DesktopProbe {
     fn foreground(&self) -> Option<Area> {
         lh_perceive::focus::foreground().map(area)
     }
+    fn controls(&self) -> Option<Result<lh_perceive::targets::Controls, String>> {
+        Some(lh_perceive::uia::foreground_controls(CONTROLS_MAX_NODES, CONTROLS_BUDGET))
+    }
 }
+
+/// Idea #1: how much of the foreground window's UI Automation tree is read
+/// per round at most.
+pub const CONTROLS_MAX_NODES: usize = 600;
+pub const CONTROLS_BUDGET: Duration = Duration::from_millis(800);
 
 fn area(r: lh_perceive::focus::ScreenRect) -> Area {
     Area { left: r.left, top: r.top, right: r.right, bottom: r.bottom }

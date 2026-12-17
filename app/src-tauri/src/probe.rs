@@ -275,6 +275,147 @@ fn read_changes(path: &Path) -> Vec<i64> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// --probe controls (idea #1)
+// ---------------------------------------------------------------------------
+
+/// What the controls fixture must read as: (check, passed, detail).
+pub fn check_fixture(c: &lh_perceive::targets::Controls) -> Vec<(String, bool, String)> {
+    let find = |role: &str, name: &str| c.items.iter().find(|i| i.role == role && i.name == name);
+    let mut out = Vec::new();
+    let mut push = |what: &str, ok: bool, detail: String| out.push((what.to_string(), ok, detail));
+    push("button Save draft listed", find("button", "Save draft").is_some(), String::new());
+    push("disabled Cancel not listed", find("button", "Cancel").is_none(), String::new());
+    let remember = find("checkbox", "Remember me");
+    push("Remember me is checked", remember.is_some_and(|r| r.checked == Some(true)), format!("{:?}", remember.map(|r| r.checked)));
+    let title = find("textbox", "Title");
+    push("Title holds hello world", title.is_some_and(|t| t.value.as_deref() == Some("hello world")), format!("{:?}", title.map(|t| t.value.clone())));
+    let leaked = c.items.iter().any(|i| i.value.as_deref().is_some_and(|v| v.contains("secret123")) || i.name.contains("secret123"));
+    push("the PIN's value is never read", !leaked, String::new());
+    out
+}
+
+fn spawn_fixture(script: &Path, args: &[String], err: &Path) -> Result<std::process::Child, String> {
+    std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(err).map_err(|e| format!("fixture stderr: {e}"))?)
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("fixture: {e}"))
+}
+
+fn p50(mut v: Vec<u64>) -> Option<u64> {
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
+}
+
+/// RUNTIME ONLY: read the controls of the fixture window and of an Explorer
+/// window this probe opens on harness\ (then closes), timing each read.
+/// Sends no input and takes no focus: windows are read by handle.
+pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String> {
+    use lh_perceive::uia::window_controls;
+    let budget = (crate::runtime::CONTROLS_MAX_NODES, crate::runtime::CONTROLS_BUDGET);
+    let layout = lh_perceive::capture::enumerate()?;
+    let m = *layout.monitors().iter().max_by_key(|m| m.left + m.width as i32).ok_or("no monitor")?;
+    let (x, y) = (m.left + m.width as i32 - 480, m.top + m.height as i32 - 340);
+    let err = std::env::temp_dir().join(format!("lh-controls-probe-{}.err", std::process::id()));
+    let fixture = root.join("harness").join("fixtures").join("controls-window.ps1");
+    let mut child = spawn_fixture(&fixture, &["-X".into(), x.to_string(), "-Y".into(), y.to_string(), "-Seconds".into(), "60".into()], &err)?;
+    let before: std::collections::HashSet<isize> = lh_act::guard::window_facts().iter().map(|w| w.hwnd).collect();
+    let mut explorer: Option<isize> = None;
+    let result = (|| -> Result<PathBuf, String> {
+        let hwnd = wait_for_window("LiteHands controls fixture", Duration::from_secs(20))
+            .map_err(|e| format!("{e}; fixture said: {}", std::fs::read_to_string(&err).unwrap_or_default().trim()))?;
+        std::thread::sleep(Duration::from_millis(800));
+        let mut fixture_ms = Vec::new();
+        let mut read = None;
+        for _ in 0..10 {
+            let c = window_controls(hwnd, budget.0, budget.1)?;
+            fixture_ms.push(c.ms);
+            read = Some(c);
+        }
+        let read = read.ok_or("no read")?;
+        let checks = check_fixture(&read);
+        let shot = {
+            let r = lh_perceive::focus::window_rect(hwnd).ok_or("no rect")?;
+            let mon = *layout.monitors().iter().find(|mm| mm.contains(r.center().0, r.center().1)).ok_or("off screen")?;
+            let rgba = lh_perceive::capture::capture_monitor(&mon)?;
+            let (w, h, _) = lh_perceive::idle::downscale_jpeg(&mon, &rgba)?;
+            Shot { monitor: mon, w, h, jpeg: Vec::new(), gray: None }
+        };
+        let (model_text, _) = lh_agent::controls::describe(&read, std::slice::from_ref(&shot));
+        let _ = log.emit(Stage::Perceive, "probe_controls_fixture", json!({ "items": read.items.len(), "ms": fixture_ms, "checks": checks.iter().filter(|c| c.1).count() }));
+
+        // A real app: an Explorer window on harness\, opened and closed here.
+        let folder = root.join("harness");
+        std::process::Command::new(r"C:\Windows\explorer.exe").arg(format!("/n,{}", folder.display())).spawn().map_err(|e| format!("explorer: {e}"))?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while explorer.is_none() && Instant::now() < until {
+            explorer = lh_act::guard::window_facts()
+                .into_iter()
+                .find(|w| !before.contains(&w.hwnd) && w.class == "CabinetWClass" && w.process == "explorer.exe")
+                .map(|w| w.hwnd);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let ex = explorer.ok_or("the Explorer window did not open")?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut explorer_ms = Vec::new();
+        let mut ex_read = None;
+        for _ in 0..5 {
+            let c = window_controls(ex, budget.0, budget.1)?;
+            explorer_ms.push(c.ms);
+            ex_read = Some(c);
+        }
+        let ex_read = ex_read.ok_or("no read")?;
+        let roles = |c: &lh_perceive::targets::Controls| {
+            let mut m = std::collections::BTreeMap::<&str, usize>::new();
+            for i in &c.items {
+                *m.entry(i.role).or_default() += 1;
+            }
+            m
+        };
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let receipt = json!({
+            "probe": "controls",
+            "ts": lh_log::ts_now(),
+            "app": exe,
+            "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else { "other" },
+            "budget": { "max_nodes": budget.0, "ms": budget.1.as_millis() as u64 },
+            "fixture": {
+                "items": read.items.len(), "visited": read.visited, "note": read.note,
+                "read_ms": fixture_ms, "read_ms_p50": p50(fixture_ms.clone()),
+                "checks": checks.iter().map(|(w, ok, d)| json!({ "check": w, "ok": ok, "detail": d })).collect::<Vec<_>>(),
+                "all_ok": checks.iter().all(|c| c.1),
+                "model_text": model_text,
+            },
+            "explorer": {
+                "folder": folder.display().to_string(),
+                "items": ex_read.items.len(), "visited": ex_read.visited, "note": ex_read.note,
+                "roles": roles(&ex_read),
+                "read_ms": explorer_ms, "read_ms_p50": p50(explorer_ms.clone()),
+                "names_sample": ex_read.items.iter().take(12).map(|i| format!("{} {:?}", i.role, i.name)).collect::<Vec<_>>(),
+            },
+        });
+        let dir = root.join("harness").join("receipts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}-probe-controls.json", lh_log::ts_now().replace(':', "-")));
+        std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let _ = log.emit(Stage::Perceive, "probe_end", json!({ "probe": "controls", "receipt": path.display().to_string() }));
+        Ok(path)
+    })();
+    if let Some(ex) = explorer {
+        lh_act::guard::close_window(ex);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&err);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +453,26 @@ mod tests {
         assert_eq!(v["click"]["false_change"], 0, "the prior-change sample is left out");
         assert_eq!(v["click"]["left_out_prior_change"], 1);
         assert_eq!(v["click"]["detection_rate"], Value::Null, "no real change sampled");
+    }
+
+    #[test]
+    fn the_controls_fixture_checks_catch_each_mistake() {
+        use lh_perceive::targets::{Control, Controls};
+        let c = |role: &'static str, name: &str| Control { role, name: name.into(), value: None, checked: None, focused: false, left: 0, top: 0, right: 9, bottom: 9 };
+        let good = Controls {
+            items: vec![
+                Control { value: Some("hello world".into()), ..c("textbox", "Title") },
+                c("textbox", "PIN"),
+                Control { checked: Some(true), ..c("checkbox", "Remember me") },
+                c("button", "Save draft"),
+            ],
+            ..Default::default()
+        };
+        assert!(check_fixture(&good).iter().all(|r| r.1), "{:?}", check_fixture(&good));
+        let mut bad = good.clone();
+        bad.items[1].value = Some("secret123".into());
+        bad.items.push(c("button", "Cancel"));
+        let failed: Vec<String> = check_fixture(&bad).into_iter().filter(|r| !r.1).map(|r| r.0).collect();
+        assert_eq!(failed, vec!["disabled Cancel not listed", "the PIN's value is never read"]);
     }
 }

@@ -25,9 +25,12 @@ pub mod ffmpeg;
 pub mod idle;
 pub mod layout;
 pub mod monitors;
+pub mod targets;
 pub mod video;
 
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
 pub mod focus;
+#[cfg(windows)]
+pub mod uia;

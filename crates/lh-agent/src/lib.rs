@@ -13,6 +13,7 @@
 
 pub mod agent;
 pub mod backend;
+pub mod controls;
 pub mod control;
 pub mod memory;
 pub mod toolset;

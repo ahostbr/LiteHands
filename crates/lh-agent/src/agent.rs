@@ -43,6 +43,7 @@ use litetui_backends::request::{ChatRequest, ContentPart, ImageUrl, Message, Rol
 use serde_json::json;
 
 use crate::toolset::{self, Screen};
+use crate::controls::{self, Listed};
 use crate::verify::{Probe, Verifier};
 
 /// One monitor's screenshot as the model is sent it.
@@ -200,6 +201,8 @@ impl SentScreens {
 const DEFAULT_SYSTEM: &str = "You are LiteHands, a local computer-use agent on Windows. \
 You see each monitor as a screenshot; the text before each screenshot names the monitor. \
 Give every point as {monitor, x, y} in the pixels of that monitor's screenshot. \
+When a numbered controls list comes with the screenshots, click a listed control by its number \
+({\"element\": N}) rather than by a point: the click then lands on that control. \
 Act through tools: point, click, double_click, drag, scroll, type, key, draw, \
 run_command, open_app, open_url, read_file, write_file. Work in small steps; after \
 your tools run you are sent new screenshots, so check them before the next step. \
@@ -337,6 +340,12 @@ impl AgentLoop {
         let mut messages = vec![Message::system(system)];
         let mut sent = SentScreens::default();
         let mut parts = sent.parts(&mut messages, 1, 0, &input.shots);
+        // Idea #1: the foreground window's controls, numbered for click.
+        let listed: RefCell<Vec<Listed>> = RefCell::new(Vec::new());
+        if let Some((part, l)) = self.controls_part(task_id, &input.shots) {
+            parts.push(part);
+            *listed.borrow_mut() = l;
+        }
         parts.push(ContentPart::Text { text: input.transcript.clone() });
         messages.push(Message::user_parts(parts));
         let mut screens: Vec<Screen> = input.shots.iter().map(Shot::screen).collect();
@@ -411,7 +420,7 @@ impl AgentLoop {
                         name: name.clone(),
                         arguments: args.clone(),
                     };
-                    let result = self.execute(task_id, &screens, &call, &verifier);
+                    let result = self.execute(task_id, &screens, &call, &verifier, &listed);
                     early.push((call, result));
                 }
             };
@@ -495,7 +504,7 @@ impl AgentLoop {
                                 if self.safety.is_halted() {
                                     return Ok(self.finish(task_id, start_ms, rounds, TaskOutcome::Halted));
                                 }
-                                self.execute(task_id, &screens, call, &verifier)
+                                self.execute(task_id, &screens, call, &verifier, &listed)
                             }
                         };
                         messages.push(Message::tool_result(&call.id, result));
@@ -523,6 +532,13 @@ impl AgentLoop {
                             let at = messages.len();
                             let shots = sent.parts(&mut messages, at, 1, &fresh);
                             parts.extend(shots);
+                            match self.controls_part(task_id, &fresh) {
+                                Some((part, l)) => {
+                                    parts.push(part);
+                                    *listed.borrow_mut() = l;
+                                }
+                                None => listed.borrow_mut().clear(),
+                            }
                             messages.push(Message::user_parts(parts));
                             screens = fresh.iter().map(Shot::screen).collect();
                             if let Some(v) = verifier.borrow_mut().as_mut() {
@@ -544,7 +560,23 @@ impl AgentLoop {
 
     /// Run one tool call (inside the screen checks when there is a probe)
     /// and log it.
-    fn execute(&self, task_id: &str, screens: &[Screen], call: &ToolCall, verifier: &RefCell<Option<Verifier>>) -> String {
+    fn execute(
+        &self,
+        task_id: &str,
+        screens: &[Screen],
+        call: &ToolCall,
+        verifier: &RefCell<Option<Verifier>>,
+        listed: &RefCell<Vec<Listed>>,
+    ) -> String {
+        // A click on a listed control is a click on its centre.
+        let call = match controls::resolve(call, &listed.borrow()) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.log.emit_task(task_id, Stage::Model, "tool_call", json!({ "name": call.name, "failed": true }));
+                return format!("error: {e}");
+            }
+        };
+        let call = &call;
         let run = || toolset::execute_tool(&self.runner, &self.tools, screens, call);
         let result = match verifier.borrow_mut().as_mut() {
             Some(v) => {
@@ -561,6 +593,28 @@ impl AgentLoop {
         result
     }
 
+    /// Idea #1: the foreground window's controls as a text part, and the
+    /// numbered list `click {"element": N}` resolves against. `None` with no
+    /// probe, no reader, or nothing on the screenshots sent.
+    fn controls_part(&self, task_id: &str, shots: &[Shot]) -> Option<(ContentPart, Vec<Listed>)> {
+        match self.probe.as_ref()?.controls()? {
+            Ok(c) => {
+                let (text, listed) = controls::describe(&c, shots);
+                let _ = self.log.emit_task(
+                    task_id,
+                    Stage::Perceive,
+                    "controls",
+                    json!({ "window": c.window, "found": c.items.len(), "listed": listed.len(),
+                            "visited": c.visited, "ms": c.ms, "note": c.note }),
+                );
+                (!text.is_empty()).then_some((ContentPart::Text { text }, listed))
+            }
+            Err(e) => {
+                let _ = self.log.emit_task(task_id, Stage::Perceive, "controls_error", json!({ "error": e }));
+                None
+            }
+        }
+    }
     /// New screenshots after a round, once the screen has settled for
     /// `settle`. `None` when there is no capture or a halt came first.
     fn fresh_screens(&self, task_id: &str, settle: Duration) -> Option<Vec<Shot>> {
