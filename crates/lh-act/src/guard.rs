@@ -419,6 +419,21 @@ pub fn window_facts() -> Vec<WindowFacts> {
     }
 }
 
+/// The foreground window's top-level facts (the risk check reads these).
+pub fn foreground_facts() -> Option<WindowFacts> {
+    #[cfg(windows)]
+    {
+        let fg = win::foreground();
+        // roots(): [the window, its root, its root owner]; the root holds the title.
+        let h = *fg.get(1).or(fg.first())?;
+        Some(win::facts(h, win::title(h)))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Whether the process `pid` may be ended to get rid of a run window that
 /// would not close (Notepad holds WM_CLOSE behind its own in-window prompts):
 /// it is a closable app, and none of its visible windows was open at the

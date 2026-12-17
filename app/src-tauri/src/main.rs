@@ -187,7 +187,8 @@ fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
             let arms: Vec<&str> = arms.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
             litehands_app_lib::probe::run_voice_probe(&root, args.probe_n, &arms, "http://127.0.0.1:8091", log)
         }
-        other => Err(format!("unknown probe {other:?} (change, controls, stream, video, ab, voice)")),
+        "risk" => litehands_app_lib::probe::run_risk_probe(&root, log),
+        other => Err(format!("unknown probe {other:?} (change, controls, stream, video, ab, voice, risk)")),
     };
     match result {
         Ok(path) => {

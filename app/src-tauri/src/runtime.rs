@@ -612,7 +612,11 @@ impl Runtime {
     ) -> Result<Arc<Self>, String> {
         let input =
             Arc::new(SendInputBackend::new(None).map_err(|e| format!("input backend: {e}"))?);
-        Self::with_backends(log, safety, settings, settings_path, input, Arc::new(ShellLauncher))
+        let rt = Self::with_backends(log, safety, settings, settings_path, input, Arc::new(ShellLauncher))?;
+        // Idea #5: real input gets the risk check; a recording one (probes)
+        // has no desktop to read.
+        rt.runner.set_risk_desk(Arc::new(lh_act::risk::Win32RiskDesk));
+        Ok(rt)
     }
 
     /// The same runtime with its input and launches going elsewhere: the

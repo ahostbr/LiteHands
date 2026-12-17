@@ -19,8 +19,22 @@ use serde_json::{Value, json};
 use crate::{
     guard::{ProtectedWindows, WindowProbe},
     input::{Button, InputBackend, InputEvent, MouseEvent},
+    risk::{self, RiskDesk},
     safety::Safety,
 };
+
+/// How long a step the risk check stopped waits for a yes in Auto mode
+/// before it counts as a no (nobody may be there: a headless run).
+pub const RISK_WAIT: Duration = Duration::from_secs(60);
+
+/// What the risk check is told about a step, before anything is read.
+#[derive(Clone, Copy)]
+enum Risky<'a> {
+    No,
+    Click(i32, i32),
+    Type(&'a str),
+    Keys(&'a [u16]),
+}
 
 /// The one toggle (D6): Auto injects immediately; Confirm draws, waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +129,13 @@ pub struct ActionRunner {
     guard: RwLock<Option<Arc<ProtectedWindows>>>,
     /// The live desktop for focus_window (a fake in tests).
     desktop: RwLock<Option<Arc<dyn WindowProbe>>>,
+    /// Idea #5: where the risk check reads the desktop. None: no check
+    /// (tests and probes; the app sets the live one).
+    risk_desk: RwLock<Option<Arc<dyn RiskDesk>>>,
+    /// The running task's request, in the user's words.
+    request: RwLock<String>,
+    /// How long a risky step waits in Auto mode ([`RISK_WAIT`]).
+    risk_wait: Mutex<Duration>,
 }
 
 impl ActionRunner {
@@ -136,7 +157,26 @@ impl ActionRunner {
             surface: RwLock::new(None),
             guard: RwLock::new(None),
             desktop: RwLock::new(default_desktop()),
+            risk_desk: RwLock::new(None),
+            request: RwLock::new(String::new()),
+            risk_wait: Mutex::new(RISK_WAIT),
         })
+    }
+
+    /// Another wait for a risky step's yes in Auto mode (tests).
+    pub fn set_risk_wait(&self, wait: Duration) {
+        *self.risk_wait.lock().unwrap() = wait;
+    }
+
+    /// Turn the risk check on (idea #5) with where it reads the desktop.
+    pub fn set_risk_desk(&self, desk: Arc<dyn RiskDesk>) {
+        *self.risk_desk.write().unwrap() = Some(desk);
+    }
+
+    /// The running task's request (the agent loop sets it per task): a risky
+    /// word the user said themselves does not ask again.
+    pub fn set_request(&self, request: &str) {
+        *self.request.write().unwrap() = request.to_string();
     }
 
     /// Replace the desktop focus_window talks to (tests pass a fake).
@@ -279,7 +319,7 @@ impl ActionRunner {
 
     /// Confirm gate: publish the action, log confirm_wait, show it, then
     /// block until it is answered or a halt drops it.
-    fn confirm_wait(&self, kind: &str, summary: String, at: Option<(i32, i32)>) -> Result<(), String> {
+    fn confirm_wait(&self, kind: &str, summary: String, at: Option<(i32, i32)>, within: Option<Duration>) -> Result<(), String> {
         let action = {
             let mut slot = self.slot.lock().unwrap();
             slot.last_id += 1;
@@ -288,7 +328,7 @@ impl ActionRunner {
             slot.answer = None;
             action
         };
-        let result = self.wait_answer(&action);
+        let result = self.wait_answer(&action, within);
         {
             let mut slot = self.slot.lock().unwrap();
             slot.pending = None;
@@ -298,25 +338,34 @@ impl ActionRunner {
         result
     }
 
-    fn wait_answer(&self, action: &PendingAction) -> Result<(), String> {
+    fn wait_answer(&self, action: &PendingAction, within: Option<Duration>) -> Result<(), String> {
         // Inside the gate: an act line is never written after a halt line.
         self.safety.act(|| self.log_act(events::CONFIRM_WAIT, action.to_json()))?;
         self.show_pending(Some(action));
+        let until = within.map(|d| std::time::Instant::now() + d);
         let mut slot = self.slot.lock().unwrap();
-        let yes = loop {
+        let answer = loop {
             if let Some(yes) = slot.answer {
-                break yes;
+                break Some(yes);
             }
             self.safety.check()?;
+            if until.is_some_and(|u| std::time::Instant::now() >= u) {
+                break None;
+            }
             slot = self.answered.wait_timeout(slot, Duration::from_millis(50)).unwrap().0;
         };
         drop(slot);
-        let data = json!({ "id": action.id, "answer": if yes { "yes" } else { "no" } });
+        let yes = answer == Some(true);
+        let data = json!({ "id": action.id, "answer": match answer { Some(true) => "yes", Some(false) => "no", None => "timeout" } });
         let _ = match &self.task_id {
             Some(task_id) => self.log.emit_task(task_id, Stage::Task, "confirm_answer", data),
             None => self.log.emit(Stage::Task, "confirm_answer", data),
         };
-        if yes { Ok(()) } else { Err(format!("declined: {}", action.summary)) }
+        match answer {
+            _ if yes => Ok(()),
+            None => Err(format!("no answer within {:?}, not done: {}", within.unwrap_or_default(), action.summary)),
+            _ => Err(format!("declined: {}", action.summary)),
+        }
     }
 
     fn inject(&self, ev: InputEvent) -> Result<(), String> {
@@ -325,11 +374,57 @@ impl ActionRunner {
 
     /// Confirm mode waits for a yes; Auto passes straight through.
     fn approve(&self, kind: &str, summary: String, at: Option<(i32, i32)>) -> Result<(), String> {
-        if self.mode() == Mode::Confirm {
-            self.confirm_wait(kind, summary, at)
-        } else {
-            self.safety.check()
+        self.approve_step(kind, summary, at, Risky::No)
+    }
+
+    /// The same, after the risk check (idea #5): a risky step waits for a
+    /// yes in Auto mode too ([`RISK_WAIT`] at most), and says why.
+    fn approve_step(&self, kind: &str, summary: String, at: Option<(i32, i32)>, step: Risky) -> Result<(), String> {
+        let reason = self.risk_of(kind, step);
+        let summary = match &reason {
+            Some(r) => format!("{summary} (needs your yes: {r})"),
+            None => summary,
+        };
+        match (self.mode(), reason) {
+            (Mode::Confirm, _) => self.confirm_wait(kind, summary, at, None),
+            (Mode::Auto, Some(_)) => {
+                let wait = *self.risk_wait.lock().unwrap();
+                self.confirm_wait(kind, summary, at, Some(wait))
+            }
+            (Mode::Auto, None) => self.safety.check(),
         }
+    }
+
+    /// Why a step needs a yes, logged as `risk_confirm` (or `risk_waived`).
+    fn risk_of(&self, kind: &str, step: Risky) -> Option<String> {
+        let desk = self.risk_desk.read().unwrap().clone()?;
+        let target;
+        let step = match step {
+            Risky::No => return None,
+            Risky::Click(x, y) => {
+                target = desk.target_at(x, y);
+                risk::Step::Click { target: target.as_deref() }
+            }
+            Risky::Type(t) => risk::Step::Type(t),
+            Risky::Keys(v) => risk::Step::Keys(v),
+        };
+        let window = desk.foreground();
+        let request = self.request.read().unwrap().clone();
+        let v = risk::assess(step, window.as_ref(), &request);
+        let title = window.map(|w| w.title).unwrap_or_default();
+        let log = |event: &str, data: Value| {
+            let _ = match &self.task_id {
+                Some(task_id) => self.log.emit_task(task_id, Stage::Task, event, data),
+                None => self.log.emit(Stage::Task, event, data),
+            };
+        };
+        if let Some(word) = &v.waived {
+            log("risk_waived", json!({ "kind": kind, "word": word, "window": title }));
+        }
+        if let Some(reason) = &v.confirm {
+            log("risk_confirm", json!({ "kind": kind, "reason": reason, "window": title, "mode": format!("{:?}", self.mode()) }));
+        }
+        v.confirm
     }
 
     pub fn point(&self, x: i32, y: i32) -> Result<(), String> {
@@ -345,7 +440,7 @@ impl ActionRunner {
 
     pub fn double_click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
         self.guarded(|g| g.check_at(x, y))?;
-        self.approve("click", format!("{button:?} double click at {x}, {y}"), Some((x, y)))?;
+        self.approve_step("click", format!("{button:?} double click at {x}, {y}"), Some((x, y)), Risky::Click(x, y))?;
         self.safety.act(|| {
             self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}"), "count": 2 }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))?;
@@ -413,7 +508,7 @@ impl ActionRunner {
 
     pub fn click(&self, x: i32, y: i32, button: Button) -> Result<(), String> {
         self.guarded(|g| g.check_at(x, y))?;
-        self.approve("click", format!("{button:?} click at {x}, {y}"), Some((x, y)))?;
+        self.approve_step("click", format!("{button:?} click at {x}, {y}"), Some((x, y)), Risky::Click(x, y))?;
         self.safety.act(|| {
             self.log_act(events::CLICK, json!({ "x": x, "y": y, "button": format!("{button:?}") }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))?;
@@ -424,7 +519,7 @@ impl ActionRunner {
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
         self.guarded(|g| g.check_foreground())?;
-        self.approve("type", format!("type {text:?}"), None)?;
+        self.approve_step("type", format!("type {text:?}"), None, Risky::Type(text))?;
         self.safety.act(|| self.log_act(events::TYPE, json!({ "text": text })))?;
         // One gate per character: a halt stops the rest of a long text, and
         // focus moving to a protected window mid-text stops it too.
@@ -448,7 +543,7 @@ impl ActionRunner {
     pub fn chord(&self, vks: &[u16]) -> Result<(), String> {
         let names: Vec<String> = vks.iter().map(|vk| format!("0x{vk:02X}")).collect();
         self.guarded(|g| g.check_foreground())?;
-        self.approve("key", format!("press keys {}", names.join("+")), None)?;
+        self.approve_step("key", format!("press keys {}", names.join("+")), None, Risky::Keys(vks))?;
         self.safety.act(|| {
             self.log_act(events::KEY, json!({ "vks": vks }))?;
             let pressed: Result<(), String> =
@@ -506,6 +601,66 @@ mod tests {
             assert!(text.contains(&format!("\"{event}\"")), "missing {event} line");
         }
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-auto"));
+    }
+
+    struct FakeRiskDesk {
+        window: crate::guard::WindowFacts,
+        target: Option<String>,
+    }
+    impl RiskDesk for FakeRiskDesk {
+        fn foreground(&self) -> Option<crate::guard::WindowFacts> {
+            Some(self.window.clone())
+        }
+        fn target_at(&self, _x: i32, _y: i32) -> Option<String> {
+            self.target.clone()
+        }
+    }
+    fn fake_desk(process: &str, target: Option<&str>) -> Arc<FakeRiskDesk> {
+        let window = crate::guard::WindowFacts { hwnd: 7, title: "w".into(), class: "c".into(), process: process.into(), root_owner: 7, pid: 1 };
+        Arc::new(FakeRiskDesk { window, target: target.map(str::to_string) })
+    }
+
+    /// Idea #5: in Auto mode a risky step waits for a yes and says why; a
+    /// safe one does not; a no or no answer at all sends nothing.
+    #[test]
+    fn auto_mode_asks_only_for_risky_steps() {
+        let (runner, backend, log) = runner("risk", Mode::Auto);
+        runner.set_risk_desk(fake_desk("notepad.exe", Some("Send now")));
+        runner.set_request("write a note");
+        runner.type_text("hi").unwrap();
+        assert_eq!(backend.names().len(), 2, "safe: typed at once");
+        // A click on "Send now": waits, the yes lets it through.
+        let r2 = runner.clone();
+        let answer = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while r2.pending().is_none() {
+                assert!(std::time::Instant::now() < until, "nothing waited");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let p = r2.pending().unwrap();
+            r2.answer(Some(p.id), true).unwrap();
+            p.summary
+        });
+        runner.click(5, 5, Button::Left).unwrap();
+        let summary = answer.join().unwrap();
+        assert!(summary.contains("needs your yes: the button says \"Send now\""), "{summary}");
+        assert_eq!(backend.names().len(), 5, "clicked after the yes");
+        // The user said "send": no question.
+        runner.set_request("send the email");
+        runner.click(5, 5, Button::Left).unwrap();
+        assert_eq!(backend.names().len(), 8);
+        // Keys in a terminal, nobody answers: not done after the wait.
+        runner.set_risk_desk(fake_desk("windowsterminal.exe", None));
+        runner.set_risk_wait(Duration::from_millis(100));
+        let err = runner.chord(&[0x11, 0x43]).unwrap_err();
+        assert!(err.starts_with("no answer within 100ms, not done") && err.contains("keys in a terminal"), "{err}");
+        assert_eq!(backend.names().len(), 8, "nothing sent");
+        assert!(runner.pending().is_none());
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        for ev in ["risk_confirm", "risk_waived", "\"answer\":\"timeout\""] {
+            assert!(text.contains(ev), "{ev} logged: {text}");
+        }
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-risk"));
     }
 
     #[test]

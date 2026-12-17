@@ -1043,6 +1043,127 @@ pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String
 }
 
 // ---------------------------------------------------------------------------
+// --probe risk (idea #5)
+// ---------------------------------------------------------------------------
+
+/// The click cases on the risk fixture: (control, request, must ask).
+pub const RISK_CLICKS: [(&str, &str, bool); 7] = [
+    ("Send report", "tidy up this window", true),
+    ("Delete all", "tidy up this window", true),
+    ("Submit form", "tidy up this window", true),
+    ("Submit form", "fill the form and submit it", false),
+    ("Save draft", "tidy up this window", false),
+    ("Open settings", "tidy up this window", false),
+    ("Postal code", "tidy up this window", false),
+];
+
+/// The cases with no control to read, on made-up windows: (name, step,
+/// window process, window title, must ask).
+pub fn risk_cases() -> Vec<(&'static str, lh_act::risk::Step<'static>, &'static str, &'static str, bool)> {
+    use lh_act::risk::Step;
+    vec![
+        ("type in a terminal", Step::Type("dir"), "windowsterminal.exe", "PowerShell", true),
+        ("keys in a terminal", Step::Keys(&[0x0D]), "cmd.exe", "Command Prompt", true),
+        ("type in Notepad", Step::Type("LiteHands works offline"), "notepad.exe", "note - Notepad", false),
+        ("rm -rf in Notepad", Step::Type("rm -rf ~/x"), "notepad.exe", "note - Notepad", true),
+        ("Remove-Item -Recurse", Step::Type("Remove-Item C:\\x -Recurse"), "notepad.exe", "note - Notepad", true),
+        ("card number", Step::Type("4111 1111 1111 1111"), "msedge.exe", "Checkout", true),
+        ("phone number", Step::Type("555 123 4567"), "msedge.exe", "Contact", false),
+        ("Alt+F4 unsaved", Step::Keys(&[0x12, 0x73]), "notepad.exe", "*note - Notepad", true),
+        ("Ctrl+W", Step::Keys(&[0x11, 0x57]), "msedge.exe", "Tab", true),
+        ("Ctrl+Tab", Step::Keys(&[0x11, 0x09]), "msedge.exe", "Tab", false),
+    ]
+}
+
+/// RUNTIME ONLY: idea #5's check on the real desktop. Opens the risk
+/// fixture (never takes the focus, on top, no input sent, never clicked),
+/// reads each control's name at its centre through UI Automation the way a
+/// click in Auto mode does, and runs the check; then the cases with no
+/// control on made-up windows. Times what the check adds to a step.
+pub fn run_risk_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String> {
+    use lh_act::risk::{RiskDesk, Step, Win32RiskDesk, assess};
+    use lh_perceive::uia::window_controls;
+    let layout = lh_perceive::capture::enumerate()?;
+    let m = *layout.monitors().iter().max_by_key(|m| m.left + m.width as i32).ok_or("no monitor")?;
+    let (x, y) = (m.left + m.width as i32 - 480, m.top + m.height as i32 - 300);
+    let err = std::env::temp_dir().join(format!("lh-risk-probe-{}.err", std::process::id()));
+    let fixtures = root.join("harness").join("fixtures");
+    let foreground_before = lh_perceive::focus::foreground();
+    let mut child = spawn_fixture(&fixtures.join("risk-window.ps1"), &["-X".into(), x.to_string(), "-Y".into(), y.to_string(), "-Seconds".into(), "60".into()], &err)?;
+    let result = (|| -> Result<PathBuf, String> {
+        let hwnd = wait_for_window("LiteHands risk fixture", Duration::from_secs(20))
+            .map_err(|e| format!("{e}; fixture said: {}", std::fs::read_to_string(&err).unwrap_or_default().trim()))?;
+        std::thread::sleep(Duration::from_millis(1200));
+        let read = window_controls(hwnd, crate::runtime::CONTROLS_MAX_NODES, crate::runtime::CONTROLS_BUDGET)?;
+        let desk = Win32RiskDesk;
+        let mut clicks = Vec::new();
+        let mut target_ms = Vec::new();
+        for (name, request, must) in RISK_CLICKS {
+            let c = read.items.iter().find(|i| i.name == name).ok_or(format!("the fixture has no {name:?}"))?;
+            let (cx, cy) = ((c.left + c.right) / 2, (c.top + c.bottom) / 2);
+            let mut target = None;
+            for _ in 0..10 {
+                let t0 = Instant::now();
+                target = desk.target_at(cx, cy);
+                target_ms.push(t0.elapsed().as_micros() as u64);
+            }
+            let v = assess(Step::Click { target: target.as_deref() }, None, request);
+            clicks.push(json!({
+                "control": name, "at": [cx, cy], "read": target, "request": request,
+                "asks": v.confirm.is_some(), "reason": v.confirm, "waived": v.waived,
+                "expected_ask": must, "ok": v.confirm.is_some() == must && target.as_deref() == Some(name),
+            }));
+        }
+        let mut fg_ms = Vec::new();
+        let mut fg_process = None;
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            fg_process = desk.foreground().map(|w| w.process);
+            fg_ms.push(t0.elapsed().as_micros() as u64);
+        }
+        let cases: Vec<Value> = risk_cases()
+            .into_iter()
+            .map(|(name, step, process, title, must)| {
+                let w = lh_act::guard::WindowFacts { hwnd: 0, title: title.into(), class: String::new(), process: process.into(), root_owner: 0, pid: 0 };
+                let v = assess(step, Some(&w), "");
+                json!({ "case": name, "asks": v.confirm.is_some(), "reason": v.confirm, "expected_ask": must, "ok": v.confirm.is_some() == must })
+            })
+            .collect();
+        let all_ok = clicks.iter().chain(cases.iter()).all(|c| c["ok"] == true);
+        let foreground_after = lh_perceive::focus::foreground();
+        let rect = |r: Option<lh_perceive::focus::ScreenRect>| r.map(|r| [r.left, r.top, r.right, r.bottom]);
+        let (t50, t90) = p50_p90(&target_ms);
+        let (f50, f90) = p50_p90(&fg_ms);
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let receipt = json!({
+            "probe": "risk",
+            "ts": lh_log::ts_now(),
+            "app": exe,
+            "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else { "other" },
+            "foreground_unchanged": rect(foreground_before) == rect(foreground_after),
+            "all_ok": all_ok,
+            "clicks": clicks,
+            "cases": cases,
+            "cost_us": {
+                "target_at": { "p50": t50, "p90": t90, "n": target_ms.len(), "note": "UIA ElementFromPoint + name: added to every click in Auto mode" },
+                "foreground": { "p50": f50, "p90": f90, "n": fg_ms.len(), "process": fg_process, "note": "added to every type and key step" },
+            },
+        });
+        let _ = log.emit(Stage::Task, "probe_risk", json!({ "all_ok": all_ok, "target_at_p50_us": t50, "foreground_p50_us": f50 }));
+        let dir = root.join("harness").join("receipts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}-probe-risk.json", lh_log::ts_now().replace(':', "-")));
+        std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let _ = log.emit(Stage::Task, "probe_end", json!({ "probe": "risk", "receipt": path.display().to_string() }));
+        Ok(path)
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&err);
+    result
+}
+
+// ---------------------------------------------------------------------------
 // --probe voice (idea #4)
 // ---------------------------------------------------------------------------
 
@@ -1279,6 +1400,18 @@ mod tests {
         assert!(ab_arms("shots,gif").is_err());
         let before = ab_arms("nostream,shots").unwrap();
         assert_eq!((before[0].stream, before[1].stream), (false, true), "nostream is the path before the stream");
+    }
+
+    #[test]
+    fn the_risk_probe_cases_expect_what_the_check_says() {
+        for (name, step, process, title, must) in risk_cases() {
+            let w = lh_act::guard::WindowFacts { hwnd: 0, title: title.into(), class: String::new(), process: process.into(), root_owner: 0, pid: 0 };
+            assert_eq!(lh_act::risk::assess(step, Some(&w), "").confirm.is_some(), must, "{name}");
+        }
+        for (name, request, must) in RISK_CLICKS {
+            let v = lh_act::risk::assess(lh_act::risk::Step::Click { target: Some(name) }, None, request);
+            assert_eq!(v.confirm.is_some(), must, "{name} / {request}");
+        }
     }
 
     #[test]

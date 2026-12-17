@@ -376,8 +376,11 @@ impl AgentLoop {
         }
         // The driving indicator is on exactly while a task may send input.
         self.runner.set_driving(true);
+        // The risk check (idea #5) lets a risky word go when the user said it.
+        self.runner.set_request(&input.transcript);
         let task_id = input.task_id.clone();
         let result = self.run_task_inner(input);
+        self.runner.set_request("");
         if let Some(m) = &self.motion {
             m.end(&task_id);
         }
