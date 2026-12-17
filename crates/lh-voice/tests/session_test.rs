@@ -503,3 +503,98 @@ fn unavailable_tts_is_logged_not_retried() {
     assert!(text.contains("tts_unavailable"), "fallback gap is logged: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+// ---------------------------------------------------------------------------
+// Idea #4: early transcription
+// ---------------------------------------------------------------------------
+
+/// A frame is voice when its first sample is loud: the state machine's own
+/// test classifier, so frame timing is exact.
+struct Loud;
+
+impl lh_voice::vad::FrameClassifier for Loud {
+    fn is_voice(&mut self, frame: &[i16]) -> Result<bool, ()> {
+        Ok(frame[0] > 1000)
+    }
+}
+
+fn frames(voice: bool, n: usize) -> Vec<i16> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let mut f = vec![0i16; 480];
+        if voice {
+            f.iter_mut().enumerate().for_each(|(i, s)| *s = if i % 2 == 0 { 20_000 } else { -20_000 });
+        }
+        out.extend(f);
+    }
+    out
+}
+
+fn early_harness(tag: &str, early_ms: u64) -> Harness {
+    let mut settings = VoiceSettings::default();
+    settings.early_stt_ms = early_ms;
+    let mut h = harness(tag, "scroll down", false, settings);
+    let detector = lh_voice::vad::SpeechDetector::with_classifier(Box::new(Loud), 300).with_pause((early_ms > 0).then_some(early_ms));
+    h.session = std::mem::replace(&mut h.session, dummy_session(tag)).with_detector(detector);
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("lh-voice-session-dummy-{tag}")));
+    h
+}
+
+fn dummy_session(tag: &str) -> Session {
+    let dir = std::env::temp_dir().join(format!("lh-voice-session-dummy-{tag}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let log = Arc::new(Log::open_at("dummy", &dir).unwrap());
+    let safety = Safety::new(log.clone(), None);
+    Session::new(log, safety, VoiceSettings::default(), FakeStt::new(""), FakeTts::new(false), FakeSink::new(), ptt_never())
+}
+
+#[test]
+fn an_utterance_that_ends_at_the_pause_uses_the_early_take() {
+    let mut h = early_harness("early-hit", 150);
+    let mut audio = frames(true, 20);
+    audio.extend(frames(false, 12)); // 360 ms: past the 300 ms hangover
+    feed_frames(&mut h, &audio);
+    assert_eq!(h.stt.calls.load(Ordering::SeqCst), 1, "one Whisper call, at the pause");
+    assert_eq!(h.turns(), vec![("scroll down".to_string(), TurnSource::Voice)]);
+    let text = h.log_text();
+    assert!(text.contains("\"stt_early\"") && text.contains("\"early\":true"), "{text}");
+    assert!(text.contains("\"since_voice_end_ms\""), "{text}");
+    h.cleanup();
+}
+
+#[test]
+fn speech_after_the_pause_drops_the_early_take() {
+    let mut h = early_harness("early-drop", 150);
+    let mut audio = frames(true, 10);
+    audio.extend(frames(false, 6)); // 180 ms: a pause, not an end
+    audio.extend(frames(true, 10));
+    audio.extend(frames(false, 12));
+    feed_frames(&mut h, &audio);
+    assert_eq!(h.stt.calls.load(Ordering::SeqCst), 2, "the dropped take and the second one");
+    assert_eq!(h.count("stt_early_dropped"), 1);
+    assert_eq!(h.turns().len(), 1, "still one turn");
+    assert!(h.log_text().contains("\"early\":true"));
+    h.cleanup();
+}
+
+#[test]
+fn with_early_transcription_off_whisper_runs_once_at_the_end() {
+    let mut h = early_harness("early-off", 0);
+    let mut audio = frames(true, 20);
+    audio.extend(frames(false, 12));
+    feed_frames(&mut h, &audio);
+    assert_eq!(h.stt.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(h.count("stt_early"), 0);
+    assert!(h.log_text().contains("\"early\":false"));
+    h.cleanup();
+}
+
+#[test]
+fn long_clips_get_no_early_take() {
+    let mut h = early_harness("early-long", 150);
+    let mut audio = frames(true, 110); // 3.3 s
+    audio.extend(frames(false, 12));
+    feed_frames(&mut h, &audio);
+    assert_eq!(h.count("stt_early"), 0, "clips over 3 s wait for the end");
+    assert_eq!(h.stt.calls.load(Ordering::SeqCst), 1);
+    h.cleanup();
+}

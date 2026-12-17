@@ -12,6 +12,11 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VadEvent {
     SpeechStart { ms: u64 },
+    /// The utterance has been quiet for the pause time (shorter than the
+    /// hangover): early enough to start transcribing it, in case it ends
+    /// here. Once per silence run; speech resuming cancels nothing here,
+    /// the session drops its early take (idea #4, early transcription).
+    Pause { ms: u64 },
     SpeechEnd { ms: u64 },
 }
 
@@ -86,6 +91,10 @@ pub struct SpeechDetector {
     silence_run_ms: u64,
     /// SpeechEnd fires after this much continuous silence (ms).
     end_hangover_ms: u64,
+    /// Pause fires after this much (None: never).
+    pause_ms: Option<u64>,
+    /// Pause already fired in this silence run.
+    paused: bool,
 }
 
 impl SpeechDetector {
@@ -102,11 +111,26 @@ impl SpeechDetector {
             in_speech: false,
             silence_run_ms: 0,
             end_hangover_ms,
+            pause_ms: None,
+            paused: false,
         }
+    }
+
+    /// Also emit [`VadEvent::Pause`] after `pause_ms` of silence inside an
+    /// utterance (only when shorter than the hangover).
+    pub fn with_pause(mut self, pause_ms: Option<u64>) -> Self {
+        self.pause_ms = pause_ms.filter(|&p| p > 0 && p < self.end_hangover_ms);
+        self
     }
 
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
+    }
+
+    /// Continuous non-speech so far inside the current utterance (ms): 0
+    /// right after a voiced frame.
+    pub fn silence_ms(&self) -> u64 {
+        self.silence_run_ms
     }
 
     /// Feed samples (any chunking); returns the boundary events they caused.
@@ -138,12 +162,17 @@ impl SpeechDetector {
                     });
                 }
                 self.silence_run_ms = 0;
+                self.paused = false;
             } else if self.in_speech {
                 self.silence_run_ms += FRAME_MS;
                 if self.silence_run_ms >= self.end_hangover_ms {
                     self.in_speech = false;
                     self.silence_run_ms = 0;
+                    self.paused = false;
                     events.push(VadEvent::SpeechEnd { ms: self.position_ms });
+                } else if self.pause_ms.is_some_and(|p| self.silence_run_ms >= p) && !self.paused {
+                    self.paused = true;
+                    events.push(VadEvent::Pause { ms: self.position_ms });
                 }
             }
         }
@@ -242,6 +271,32 @@ mod tests {
         assert!(det.process(&voice_frame(2)).is_empty());
         // Flush closes it.
         assert_eq!(det.flush(), vec![VadEvent::SpeechEnd { ms: det.position_ms }]);
+    }
+
+    #[test]
+    fn a_pause_fires_once_per_silence_run_before_the_end() {
+        let mut det = pattern_detector(300).with_pause(Some(150));
+        assert!(matches!(det.process(&voice_frame(1))[0], VadEvent::SpeechStart { .. }));
+        let mut seen = Vec::new();
+        // 4 silent frames = 120 ms: nothing; the 5th (150 ms) pauses.
+        for _ in 0..5 {
+            seen.extend(det.process(&silence_frame()));
+        }
+        assert_eq!(seen, vec![VadEvent::Pause { ms: 180 }]);
+        assert_eq!(det.silence_ms(), 150);
+        // Speech resumes: the next silence run may pause again.
+        assert!(det.process(&voice_frame(2)).is_empty());
+        assert_eq!(det.silence_ms(), 0);
+        let mut later = Vec::new();
+        for _ in 0..10 {
+            later.extend(det.process(&silence_frame()));
+        }
+        assert!(matches!(later[..], [VadEvent::Pause { .. }, VadEvent::SpeechEnd { .. }]), "{later:?}");
+        // A pause at or past the hangover is ignored.
+        let mut no = pattern_detector(90).with_pause(Some(120));
+        no.process(&voice_frame(1));
+        let evs: Vec<_> = (0..3).flat_map(|_| no.process(&silence_frame())).collect();
+        assert!(matches!(evs[..], [VadEvent::SpeechEnd { .. }]), "{evs:?}");
     }
 
     #[test]

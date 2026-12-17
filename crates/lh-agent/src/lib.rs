@@ -14,6 +14,7 @@
 pub mod agent;
 pub mod backend;
 pub mod controls;
+pub mod lane;
 pub mod control;
 pub mod memory;
 pub mod motion;

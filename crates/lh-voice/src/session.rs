@@ -130,6 +130,21 @@ pub struct Session {
     /// Samples not yet a full frame (session owns the framing so barge-in
     /// latency is one frame, not one feed chunk).
     pending: Vec<i16>,
+    /// Early transcription (idea #4): the take made at a pause, as (the
+    /// utterance's length then, the raw text), kept while no voice follows.
+    early: Option<(usize, String, u64)>,
+    early_tries: u8,
+    /// When the last voiced frame was read: speech ended there.
+    last_voice: Option<(std::time::Instant, i64)>,
+}
+
+/// Early takes per utterance, and the longest clip worth one (opensky
+/// docs/fast-voice.md: at most twice, clips of 3 s or less).
+const EARLY_TRIES: u8 = 2;
+const EARLY_MAX_SAMPLES: usize = 3 * 16_000;
+
+fn detector_for(s: &VoiceSettings) -> SpeechDetector {
+    SpeechDetector::new(s.vad_mode, s.end_hangover_ms).with_pause((s.early_stt_ms > 0).then_some(s.early_stt_ms))
 }
 
 impl Session {
@@ -142,7 +157,7 @@ impl Session {
         sink: Arc<dyn TurnSink>,
         ptt_held: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
-        let detector = SpeechDetector::new(settings.vad_mode, settings.end_hangover_ms);
+        let detector = detector_for(&settings);
         Self {
             log,
             safety,
@@ -154,7 +169,16 @@ impl Session {
             detector,
             utterance: Vec::new(),
             pending: Vec::new(),
+            early: None,
+            early_tries: 0,
+            last_voice: None,
         }
+    }
+
+    /// Use another detector (tests: a deterministic classifier).
+    pub fn with_detector(mut self, detector: SpeechDetector) -> Self {
+        self.detector = detector;
+        self
     }
 
     pub fn settings(&self) -> &VoiceSettings {
@@ -169,9 +193,10 @@ impl Session {
         self.settings.mode = mode;
         // A mode switch resets the detector: PTT frames must not leak into
         // an always-listening utterance (or vice versa).
-        self.detector = SpeechDetector::new(self.settings.vad_mode, self.settings.end_hangover_ms);
+        self.detector = detector_for(&self.settings);
         self.utterance.clear();
         self.pending.clear();
+        self.early = None;
     }
 
     /// Feed one chunk of 16 kHz mono mic samples. While halted it still
@@ -183,10 +208,10 @@ impl Session {
             if self.detector.is_in_speech() {
                 self.finalize_utterance();
             }
-            self.detector =
-                SpeechDetector::new(self.settings.vad_mode, self.settings.end_hangover_ms);
+            self.detector = detector_for(&self.settings);
             self.utterance.clear();
             self.pending.clear();
+            self.early = None;
             return;
         }
 
@@ -204,10 +229,25 @@ impl Session {
             if was_in_speech || self.detector.is_in_speech() || started_here {
                 self.utterance.extend_from_slice(&frame);
             }
+            // A voiced frame: speech goes on (or starts) here. An early take
+            // made at a pause no longer covers the utterance.
+            if self.detector.is_in_speech() && self.detector.silence_ms() == 0 {
+                self.last_voice = Some((std::time::Instant::now(), lh_log::unix_now_millis()));
+                if let Some((len, _, _)) = self.early.take() {
+                    let _ = self.log.emit(
+                        lh_log::Stage::Voice,
+                        "stt_early_dropped",
+                        serde_json::json!({ "reason": "speech resumed", "take_ms": len as u64 * 1000 / 16_000 }),
+                    );
+                }
+            }
 
             for ev in events {
                 match ev {
+                    VadEvent::Pause { .. } => self.try_early(),
                     VadEvent::SpeechStart { .. } => {
+                        self.early = None;
+                        self.early_tries = 0;
                         let _ = self.log.speech_start();
                         // T4.5 barge-in: user speech during TTS stops it
                         // within one frame (30 ms), logs barge_in, and the
@@ -265,10 +305,42 @@ impl Session {
 
     // -- internals ----------------------------------------------------------
 
-    /// Close the open utterance: silence gate → STT → hallucination filter →
-    /// wake phrase → `speech_end` log → turn (or halt).
+    /// Idea #4: the utterance went quiet for the pause time; transcribe it
+    /// now, so that if it ends here the text is ready when the hangover is
+    /// over. Short clips only, at most [`EARLY_TRIES`] an utterance.
+    fn try_early(&mut self) {
+        if self.early.is_some()
+            || self.early_tries >= EARLY_TRIES
+            || self.utterance.len() > EARLY_MAX_SAMPLES
+            || stt::is_silent(&self.utterance)
+        {
+            return;
+        }
+        self.early_tries += 1;
+        let started = std::time::Instant::now();
+        let wav_bytes = wav::write_wav_16k_mono(&self.utterance);
+        match self.stt.transcribe_wav(&wav_bytes) {
+            Ok(text) => {
+                let ms = started.elapsed().as_millis() as u64;
+                let _ = self.log.emit(
+                    lh_log::Stage::Voice,
+                    "stt_early",
+                    serde_json::json!({ "stt_ms": ms, "clip_ms": self.utterance.len() as u64 * 1000 / 16_000, "try": self.early_tries }),
+                );
+                self.early = Some((self.utterance.len(), text, ms));
+            }
+            Err(e) => {
+                let _ = self.log.emit(lh_log::Stage::Voice, "stt_failed", serde_json::json!({ "error": e, "early": true }));
+            }
+        }
+    }
+
+    /// Close the open utterance: silence gate → STT (or the early take) →
+    /// hallucination filter → wake phrase → `speech_end` log → turn (or halt).
     fn finalize_utterance(&mut self) {
         let utterance = std::mem::take(&mut self.utterance);
+        let early = self.early.take();
+        self.early_tries = 0;
         if utterance.is_empty() {
             return;
         }
@@ -277,19 +349,39 @@ impl Session {
         if stt::is_silent(&utterance) {
             return;
         }
-        let wav_bytes = wav::write_wav_16k_mono(&utterance);
-        let raw = match self.stt.transcribe_wav(&wav_bytes) {
-            Ok(t) => t,
-            Err(e) => {
-                // A failed take is reported, not retried silently.
-                let _ = self.log.emit(
-                    lh_log::Stage::Voice,
-                    "stt_failed",
-                    serde_json::json!({ "error": e }),
-                );
-                return;
+        let started = std::time::Instant::now();
+        let (raw, stt_ms, early_used) = match early {
+            // Nothing voiced since the take: its text is the utterance's.
+            Some((_, text, ms)) => (text, ms, true),
+            None => {
+                let wav_bytes = wav::write_wav_16k_mono(&utterance);
+                match self.stt.transcribe_wav(&wav_bytes) {
+                    Ok(t) => (t, started.elapsed().as_millis() as u64, false),
+                    Err(e) => {
+                        // A failed take is reported, not retried silently.
+                        let _ = self.log.emit(
+                            lh_log::Stage::Voice,
+                            "stt_failed",
+                            serde_json::json!({ "error": e }),
+                        );
+                        return;
+                    }
+                }
             }
         };
+        // Stage boundary for idea #4's measure: speech ended at the last
+        // voiced frame; the text is ready now.
+        let _ = self.log.emit(
+            lh_log::Stage::Voice,
+            "utterance",
+            serde_json::json!({
+                "clip_ms": utterance.len() as u64 * 1000 / 16_000,
+                "stt_ms": stt_ms,
+                "early": early_used,
+                "voice_end_unix_ms": self.last_voice.map(|v| v.1),
+                "since_voice_end_ms": self.last_voice.map(|v| v.0.elapsed().as_millis() as u64),
+            }),
+        );
         let text = stt::filter_hallucination(&raw);
         if text.is_empty() {
             return;

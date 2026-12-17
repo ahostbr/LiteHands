@@ -42,6 +42,7 @@ fn probe(samples: &[i16]) {
                 .map(|e| match e {
                     vad::VadEvent::SpeechStart { ms } => format!("START@{ms}"),
                     vad::VadEvent::SpeechEnd { ms } => format!("END@{ms}"),
+                    vad::VadEvent::Pause { ms } => format!("PAUSE@{ms}"),
                 })
                 .collect::<Vec<_>>()
                 .join(",")

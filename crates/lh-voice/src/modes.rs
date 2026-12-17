@@ -38,6 +38,11 @@ pub struct VoiceSettings {
     pub end_hangover_ms: u64,
     /// User speech during TTS stops TTS and starts a new turn (T4.5).
     pub barge_in: bool,
+    /// Early transcription (idea #4): start Whisper after this much silence
+    /// instead of the whole hangover, and keep that take when the utterance
+    /// ends there. 0 = off. Reference read on GitHub only: saadkamal/opensky
+    /// docs/fast-voice.md (Whisper after 6 of the 13 quiet blocks).
+    pub early_stt_ms: u64,
 }
 
 impl Default for VoiceSettings {
@@ -51,6 +56,7 @@ impl Default for VoiceSettings {
             // room tone as silence; Quality false-starts on digital silence.
             end_hangover_ms: 300,
             barge_in: true,
+            early_stt_ms: 150,
         }
     }
 }
