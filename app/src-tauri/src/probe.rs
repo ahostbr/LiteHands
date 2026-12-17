@@ -1042,6 +1042,221 @@ pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String
     result
 }
 
+// ---------------------------------------------------------------------------
+// --probe voice (idea #4)
+// ---------------------------------------------------------------------------
+
+/// The spoken fixtures (`harness/fixtures/voice/<name>.wav`, SAPI, made by
+/// `make-voice-commands.ps1`) and the action each must end in.
+pub const VOICE_PHRASES: [&str; 3] = ["scroll-down", "next-tab", "zoom-in"];
+
+/// The arms: the model decides (no lane, no early take), the lane, and the
+/// lane with the early take at a 150 ms pause.
+pub const VOICE_ARMS: [&str; 3] = ["model", "lane", "lane_early"];
+
+/// Whether an act log line is the action a phrase asks for.
+pub fn voice_act_matches(phrase: &str, line: &Value) -> bool {
+    let d = &line["data"];
+    match phrase {
+        "scroll-down" => line["event"] == "scroll" && d["amount"].as_i64().is_some_and(|a| a < 0),
+        "next-tab" => line["event"] == "key" && d["vks"] == json!([0x11, 0x09]),
+        "zoom-in" => line["event"] == "key" && (d["vks"] == json!([0x11, 0xBB]) || d["vks"] == json!([0x11, 0x6B])),
+        _ => false,
+    }
+}
+
+/// One phrase's numbers, read from the log lines written after it was fed.
+/// `end_to_act_ms`: the first act line's time minus the last voiced frame's.
+pub fn voice_metrics(phrase: &str, lines: &[Value]) -> Value {
+    let utt = lines.iter().find(|l| l["stage"] == "voice" && l["event"] == "utterance").map(|l| &l["data"]);
+    let heard = lines.iter().find(|l| l["event"] == "speech_end").and_then(|l| l["data"]["text"].as_str());
+    let act = lines.iter().find(|l| l["stage"] == "act" && (l["event"] == "scroll" || l["event"] == "key"));
+    let voice_end = utt.and_then(|u| u["voice_end_unix_ms"].as_i64());
+    let act_ms = act.and_then(|l| l["ts"].as_str()).and_then(|t| lh_log::ts_to_millis(t).ok());
+    json!({
+        "heard": heard,
+        "stt_ms": utt.map(|u| u["stt_ms"].clone()),
+        "early": utt.map(|u| u["early"].clone()),
+        "clip_ms": utt.map(|u| u["clip_ms"].clone()),
+        "text_ready_ms": utt.map(|u| u["since_voice_end_ms"].clone()),
+        "local": lines.iter().any(|l| l["event"] == "local_command"),
+        "end_to_act_ms": voice_end.zip(act_ms).map(|(v, a)| a - v),
+        "correct": act.is_some_and(|l| voice_act_matches(phrase, l)),
+    })
+}
+
+/// Per phrase and arm: p50/p90 of speech end to action, and to text ready.
+pub fn voice_summary(runs: &[Value], arms: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for phrase in VOICE_PHRASES {
+        let mut per = serde_json::Map::new();
+        for arm in arms {
+            let rs: Vec<&Value> = runs.iter().filter(|r| r["phrase"] == phrase && r["arm"] == *arm).collect();
+            let u = |key: &str| -> Vec<u64> { rs.iter().filter_map(|r| r["metrics"][key].as_u64()).collect() };
+            let pair = |v: Vec<u64>| {
+                let (a, b) = p50_p90(&v);
+                json!({ "p50": a, "p90": b, "n": v.len() })
+            };
+            per.insert(
+                arm.to_string(),
+                json!({
+                    "runs": rs.len(),
+                    "correct": rs.iter().filter(|r| r["metrics"]["correct"] == true).count(),
+                    "end_to_act_ms": pair(u("end_to_act_ms")),
+                    "text_ready_ms": pair(u("text_ready_ms")),
+                    "stt_ms": pair(u("stt_ms")),
+                }),
+            );
+        }
+        out.insert(phrase.to_string(), Value::Object(per));
+    }
+    Value::Object(out)
+}
+
+/// RUNTIME ONLY: idea #4's measure, ms from the end of speech to the action
+/// (Sentinel 2ae93b47). Each spoken fixture plus a second of silence is fed
+/// in real time (30 ms frames on a 30 ms clock) into a real voice `Session`:
+/// the real VAD, Whisper at :8080 as a client, the app's own `VoiceSink` and
+/// `Runtime`. Input goes to a recording backend and launches to a recording
+/// launcher: nothing reaches the desktop. No microphone, no sound, no window.
+/// The model arm needs the model server (`base_url`) like the A/B does.
+pub fn run_voice_probe(root: &Path, n: usize, arms: &[&str], base_url: &str, log: &Arc<Log>) -> Result<PathBuf, String> {
+    use lh_act::input::RecordingBackend;
+    use lh_act::tools::RecordingLauncher;
+    use lh_voice::modes::VoiceSettings;
+    use lh_voice::session::{Session, TurnSink};
+    use lh_voice::stt::{SttTransport, WhisperCpp};
+    use lh_voice::tts::{TtsBackend, TtsDispatch};
+
+    /// Replies are not spoken: no sound leaves the probe.
+    struct Mute;
+    impl TtsBackend for Mute {
+        fn dispatch(&self, _chunk: &str) -> TtsDispatch {
+            TtsDispatch::Spoken
+        }
+        fn stop_playback(&self) {}
+        fn playing(&self) -> bool {
+            false
+        }
+    }
+
+    for a in arms {
+        if !VOICE_ARMS.contains(a) {
+            return Err(format!("unknown voice arm {a:?} ({})", VOICE_ARMS.join(", ")));
+        }
+    }
+    let started = Instant::now();
+    let dir = root.join("harness").join("fixtures").join("voice");
+    let mut clips = Vec::new();
+    for p in VOICE_PHRASES {
+        let bytes = std::fs::read(dir.join(format!("{p}.wav"))).map_err(|e| format!("{p}.wav: {e}"))?;
+        let wav = lh_voice::wav::read_wav(&bytes)?;
+        if wav.sample_rate != 16_000 {
+            return Err(format!("{p}.wav is {} Hz, not 16 kHz", wav.sample_rate));
+        }
+        clips.push((p, wav.to_mono()));
+    }
+    let tmp = std::env::temp_dir().join(format!("lh-voice-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<PathBuf, String> {
+        let vlog = Arc::new(Log::open_at("probe-voice", &tmp).map_err(|e| e.to_string())?);
+        let safety = Safety::new(vlog.clone(), Some("probe-voice".into()));
+        let input = Arc::new(RecordingBackend::new());
+        let settings = crate::runtime::AppSettings { base_url: Some(base_url.to_string()), ..Default::default() };
+        let rt = crate::runtime::Runtime::with_backends(
+            vlog.clone(),
+            safety.clone(),
+            settings,
+            tmp.join("settings.json"),
+            input.clone(),
+            Arc::new(RecordingLauncher::new()),
+        )?;
+        // The idle screenshots the app keeps for a turn.
+        if let Ok(layout) = lh_perceive::capture::enumerate() {
+            rt.frames.refresh_from_layout(&layout);
+        }
+        let stt = Arc::new(WhisperCpp::new()) as Arc<dyn SttTransport>;
+        let tts = Arc::new(Mute) as Arc<dyn TtsBackend>;
+        let session_for = |arm: &str| {
+            let sink = Arc::new(crate::runtime::VoiceSink { rt: rt.clone(), local_lane: arm != "model" }) as Arc<dyn TurnSink>;
+            let vs = VoiceSettings { early_stt_ms: if arm == "lane_early" { 150 } else { 0 }, ..Default::default() };
+            Session::new(vlog.clone(), safety.clone(), vs, stt.clone(), tts.clone(), sink, lh_voice::session::ptt_never())
+        };
+        let mut sessions: Vec<(&str, Session)> = arms.iter().map(|a| (*a, session_for(a))).collect();
+        let _ = log.emit(Stage::Task, "probe_start", json!({ "probe": "voice", "n": n, "arms": arms }));
+        let mut runs = Vec::new();
+        for i in 0..n {
+            for (pi, (phrase, samples)) in clips.iter().enumerate() {
+                for k in 0..sessions.len() {
+                    // Rotated like the A/B, so no arm always follows another.
+                    let idx = (i + pi + k) % sessions.len();
+                    let arm = sessions[idx].0;
+                    let mark = std::fs::read_to_string(vlog.path()).map(|t| t.len()).unwrap_or(0);
+                    // 300 ms of silence, the phrase, a second of silence: in
+                    // 30 ms frames, each on its own 30 ms tick.
+                    let mut audio = vec![0i16; 4_800];
+                    audio.extend_from_slice(samples);
+                    audio.extend(std::iter::repeat_n(0i16, 16_000));
+                    let t0 = Instant::now();
+                    for (f, frame) in audio.chunks(480).enumerate() {
+                        let due = t0 + Duration::from_millis(30 * f as u64);
+                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                        sessions[idx].1.feed(frame);
+                    }
+                    // Wait for the action, then for the work to end, so the
+                    // next phrase starts on an idle runtime.
+                    let until = Instant::now() + Duration::from_secs(if arm == "model" { 90 } else { 15 });
+                    let lines = loop {
+                        let text = std::fs::read_to_string(vlog.path()).unwrap_or_default();
+                        let lines: Vec<Value> = text.get(mark..).unwrap_or("").lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+                        let done = if arm == "model" {
+                            lines.iter().any(|l| l["event"] == "task_end" || l["event"] == "task_rejected")
+                        } else {
+                            lines.iter().any(|l| l["event"] == "local_done") || (lines.iter().any(|l| l["event"] == "utterance") && !lines.iter().any(|l| l["event"] == "local_command") && lines.iter().any(|l| l["event"] == "task_end" || l["event"] == "task_rejected"))
+                        };
+                        if done || Instant::now() > until {
+                            break lines;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    };
+                    let m = voice_metrics(phrase, &lines);
+                    let _ = log.emit(Stage::Task, "probe_voice_run", json!({ "phrase": phrase, "arm": arm, "run": i, "end_to_act_ms": m["end_to_act_ms"], "correct": m["correct"] }));
+                    runs.push(json!({ "phrase": phrase, "arm": arm, "run": i, "metrics": m }));
+                    if safety.is_halted() {
+                        return Err("halted".into());
+                    }
+                }
+            }
+        }
+        let summary = voice_summary(&runs, arms);
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let receipt = json!({
+            "probe": "voice",
+            "ts": lh_log::ts_now(),
+            "app": exe,
+            "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else if exe.to_lowercase().contains("\\debug\\") { "debug" } else { "unknown" },
+            "stt": "whisper.cpp http://127.0.0.1:8080 (client)",
+            "server": base_url,
+            "n_per_arm_per_phrase": n,
+            "arms": arms,
+            "recorded_input": input.names(),
+            "summary": summary,
+            "runs": runs,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        });
+        let dir = root.join("harness").join("receipts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}-probe-voice.json", lh_log::ts_now().replace(':', "-")));
+        std::fs::write(&path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let _ = log.emit(Stage::Task, "probe_end", json!({ "probe": "voice", "receipt": path.display().to_string() }));
+        Ok(path)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,6 +1279,26 @@ mod tests {
         assert!(ab_arms("shots,gif").is_err());
         let before = ab_arms("nostream,shots").unwrap();
         assert_eq!((before[0].stream, before[1].stream), (false, true), "nostream is the path before the stream");
+    }
+
+    #[test]
+    fn voice_runs_are_timed_from_the_last_voiced_frame_to_the_action() {
+        let lines = vec![
+            json!({ "ts": "2026-12-17T10:00:00.900Z", "stage": "voice", "event": "utterance", "data": { "stt_ms": 90, "early": true, "clip_ms": 1500, "voice_end_unix_ms": lh_log::ts_to_millis("2026-12-17T10:00:00.700Z").unwrap(), "since_voice_end_ms": 200 } }),
+            json!({ "ts": "2026-12-17T10:00:00.901Z", "stage": "voice", "event": "speech_end", "data": { "text": "Scroll down." } }),
+            json!({ "ts": "2026-12-17T10:00:00.902Z", "stage": "voice", "event": "local_command", "data": {} }),
+            json!({ "ts": "2026-12-17T10:00:00.910Z", "stage": "act", "event": "scroll", "data": { "amount": -5 } }),
+        ];
+        let m = voice_metrics("scroll-down", &lines);
+        assert_eq!((m["end_to_act_ms"].clone(), m["text_ready_ms"].clone()), (json!(210), json!(200)));
+        assert_eq!((m["correct"].clone(), m["local"].clone(), m["heard"].clone()), (json!(true), json!(true), json!("Scroll down.")));
+        assert_eq!(voice_metrics("zoom-in", &lines)["correct"], false, "a scroll is not a zoom");
+        let key = json!({ "event": "key", "data": { "vks": [0x11, 0x09] } });
+        assert!(voice_act_matches("next-tab", &key) && !voice_act_matches("zoom-in", &key));
+        let runs = vec![json!({ "phrase": "scroll-down", "arm": "lane", "run": 0, "metrics": m })];
+        let s = voice_summary(&runs, &["lane", "model"]);
+        assert_eq!(s["scroll-down"]["lane"]["end_to_act_ms"]["p50"], 210);
+        assert_eq!(s["scroll-down"]["model"]["runs"], 0);
     }
 
     #[test]

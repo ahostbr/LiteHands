@@ -37,9 +37,10 @@ struct Args {
     /// `--stream`: the change probe reads the active stream (DXGI
     /// duplication and its dirty rectangles) instead of BitBlt.
     probe_stream: bool,
-    /// `--probe ab`: runs per arm per task, and the arms.
+    /// `--probe ab` / `--probe voice`: runs per arm per task, and the arms
+    /// (each probe has its own default).
     probe_n: usize,
-    probe_arms: String,
+    probe_arms: Option<String>,
 }
 
 fn parse_args(argv: impl Iterator<Item = String>) -> Args {
@@ -57,7 +58,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         probe_whole_monitor: false,
         probe_stream: false,
         probe_n: 10,
-        probe_arms: "nostream,shots,video8,video16,video30".into(),
+        probe_arms: None,
     };
     let mut it = argv.peekable();
     while let Some(a) = it.next() {
@@ -96,7 +97,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
             }
             "--arms" => {
                 if let Some(v) = it.next() {
-                    args.probe_arms = v;
+                    args.probe_arms = Some(v);
                 }
             }
             "--script" => {
@@ -177,11 +178,16 @@ fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
     let result = match name {
         "change" => litehands_app_lib::probe::run_change_probe(&root, args.probe_seconds, args.probe_clock, args.probe_whole_monitor, args.probe_stream, log),
         "stream" => litehands_app_lib::probe::run_stream_probe(&root, args.probe_seconds, log),
-        "ab" => litehands_app_lib::probe::ab_arms(&args.probe_arms)
+        "ab" => litehands_app_lib::probe::ab_arms(args.probe_arms.as_deref().unwrap_or("nostream,shots,video8,video16,video30"))
             .and_then(|arms| litehands_app_lib::probe::run_ab_probe(&root, args.probe_n, &arms, "http://127.0.0.1:8091", log)),
         "video" => litehands_app_lib::probe::run_video_probe(&root, args.probe_seconds, "http://127.0.0.1:8091", log),
         "controls" => litehands_app_lib::probe::run_controls_probe(&root, log),
-        other => Err(format!("unknown probe {other:?} (change, controls, stream, video, ab)")),
+        "voice" => {
+            let arms = args.probe_arms.as_deref().unwrap_or("model,lane,lane_early");
+            let arms: Vec<&str> = arms.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
+            litehands_app_lib::probe::run_voice_probe(&root, args.probe_n, &arms, "http://127.0.0.1:8091", log)
+        }
+        other => Err(format!("unknown probe {other:?} (change, controls, stream, video, ab, voice)")),
     };
     match result {
         Ok(path) => {

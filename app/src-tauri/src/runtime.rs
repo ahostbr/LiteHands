@@ -479,10 +479,16 @@ pub enum VoiceCommand {
 /// just another task submission.
 pub struct VoiceSink {
     pub rt: Arc<Runtime>,
+    /// Idea #4: a spoken exact phrase ("scroll down") acts without the
+    /// model. Off only for the voice probe's model arm.
+    pub local_lane: bool,
 }
 
 impl TurnSink for VoiceSink {
     fn submit_turn(&self, text: String, source: TurnSource) {
+        if self.local_lane && source == TurnSource::Voice && self.rt.try_local(&text) {
+            return;
+        }
         let src = match source {
             TurnSource::Voice => "voice",
             TurnSource::Typed => "typed",
@@ -591,6 +597,8 @@ pub struct Runtime {
     ptt_installed: AtomicBool,
     voice_tx: Mutex<Option<Sender<VoiceCommand>>>,
     speaker_tx: Mutex<Option<Sender<Say>>>,
+    /// Idea #4: the voice phrases that act without the model.
+    lane: Mutex<lh_agent::lane::Lane>,
 }
 
 impl Runtime {
@@ -604,6 +612,19 @@ impl Runtime {
     ) -> Result<Arc<Self>, String> {
         let input =
             Arc::new(SendInputBackend::new(None).map_err(|e| format!("input backend: {e}"))?);
+        Self::with_backends(log, safety, settings, settings_path, input, Arc::new(ShellLauncher))
+    }
+
+    /// The same runtime with its input and launches going elsewhere: the
+    /// voice probe records them instead of sending them.
+    pub fn with_backends(
+        log: Arc<Log>,
+        safety: Arc<Safety>,
+        settings: AppSettings,
+        settings_path: PathBuf,
+        input: Arc<dyn InputBackend>,
+        launcher: Arc<dyn lh_act::tools::Launcher>,
+    ) -> Result<Arc<Self>, String> {
         // First hook, so a halt lets go of the mouse and keys before
         // anything slower runs.
         let held_input = input.clone();
@@ -617,7 +638,7 @@ impl Runtime {
             None,
             parse_act(&settings.act),
         );
-        let tools = Tools::new(log.clone(), safety.clone(), None, Arc::new(ShellLauncher));
+        let tools = Tools::new(log.clone(), safety.clone(), None, launcher);
         let busy = Arc::new(AtomicBool::new(false));
         let stream: StreamSlot = Arc::new(Mutex::new(None));
         let vision = Arc::new(Mutex::new(vision_of(&settings)));
@@ -639,7 +660,51 @@ impl Runtime {
             ptt_installed: AtomicBool::new(false),
             voice_tx: Mutex::new(None),
             speaker_tx: Mutex::new(None),
+            lane: Mutex::new(lh_agent::lane::Lane::default()),
         }))
+    }
+
+    /// Idea #4: act on a spoken exact phrase without the model. True when
+    /// the phrase was taken (the action runs on its own thread, because in
+    /// Confirm mode it waits for a spoken yes that this voice thread must
+    /// still be free to hear). False: the text goes to the model as a turn.
+    /// Skipped while a task drives, so a phrase never interleaves with the
+    /// model's own actions.
+    pub fn try_local(&self, text: &str) -> bool {
+        use lh_agent::lane::Local;
+        if self.loop_cell.read().unwrap().is_busy() {
+            return false;
+        }
+        let Some(local) = self.lane.lock().unwrap().parse(text, std::time::Instant::now()) else {
+            return false;
+        };
+        let action = match &local {
+            Local::Scroll(n) => json!({ "scroll": n }),
+            Local::Keys(vks) => json!({ "keys": vks }),
+        };
+        let _ = self
+            .log
+            .emit(Stage::Voice, "local_command", json!({ "text": text, "action": action }));
+        let runner = self.runner.clone();
+        let log = self.log.clone();
+        let spawned = std::thread::Builder::new().name("lh-local".into()).spawn(move || {
+            let t0 = std::time::Instant::now();
+            let r = match local {
+                Local::Scroll(n) => runner.scroll(n),
+                Local::Keys(vks) => runner.chord(&vks),
+            };
+            let _ = log.emit(
+                Stage::Voice,
+                "local_done",
+                json!({
+                    "ok": r.is_ok(),
+                    "ms": t0.elapsed().as_millis() as u64,
+                    "error": r.err(),
+                }),
+            );
+        });
+        // No thread, no action: the model gets the turn instead.
+        spawned.is_ok()
     }
 
     pub fn snapshot(&self) -> ModeSnapshot {
@@ -924,7 +989,7 @@ impl Runtime {
         let held = self.ptt_held.clone();
         let log = self.log.clone();
         let safety = self.safety.clone();
-        let sink = Arc::new(VoiceSink { rt }) as Arc<dyn TurnSink>;
+        let sink = Arc::new(VoiceSink { rt, local_lane: true }) as Arc<dyn TurnSink>;
         let stt = Arc::new(WhisperCpp::new()) as Arc<dyn SttTransport>;
         // Session (and its WebRTC VAD handle) is deliberately NOT Send (WS4
         // design), so it is constructed ON the thread that uses it.
@@ -1240,7 +1305,7 @@ mod tests {
     #[test]
     fn voice_sink_answers_through_the_runner() {
         let (rt, _log, dir) = test_rt("voice-sink");
-        let sink = VoiceSink { rt: rt.clone() };
+        let sink = VoiceSink { rt: rt.clone(), local_lane: true };
         assert!(sink.answer(true).unwrap_err().contains("nothing is waiting"));
         rt.apply_mode(json!({ "act": "confirm" })).unwrap();
         let runner = rt.runner.clone();
@@ -1254,6 +1319,40 @@ mod tests {
         }
         sink.answer(false).unwrap();
         assert!(typing.join().unwrap().unwrap_err().contains("declined"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Idea #4: a spoken exact phrase goes through the runner (here: waits
+    /// for a yes in Confirm mode, is declined, so nothing is pressed); any
+    /// other text is left for the model.
+    #[test]
+    fn a_spoken_lane_phrase_acts_through_the_runner_without_the_model() {
+        let (rt, log, dir) = test_rt("voice-lane");
+        rt.apply_mode(json!({ "act": "confirm" })).unwrap();
+        assert!(!rt.try_local("open notepad"), "not a lane phrase");
+        let sink = VoiceSink { rt: rt.clone(), local_lane: true };
+        sink.submit_turn("Next tab.".to_string(), TurnSource::Voice);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pending = loop {
+            if let Some(p) = rt.runner.pending() {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing became pending");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(pending.kind, "key");
+        sink.answer(false).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let text = loop {
+            let text = std::fs::read_to_string(log.path()).unwrap();
+            if text.contains("local_done") {
+                break text;
+            }
+            assert!(std::time::Instant::now() < deadline, "no local_done: {text}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(text.contains("local_command") && text.contains("\"ok\":false"), "{text}");
+        assert!(!text.contains("user_turn"), "the model got no turn: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
