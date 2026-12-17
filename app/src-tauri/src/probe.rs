@@ -904,24 +904,58 @@ fn p50(mut v: Vec<u64>) -> Option<u64> {
     v.get(v.len() / 2).copied()
 }
 
-/// RUNTIME ONLY: read the controls of the fixture window and of an Explorer
-/// window this probe opens on harness\ (then closes), timing each read.
-/// Sends no input and takes no focus: windows are read by handle.
+/// What the list fixture must read as: (check, passed, detail).
+pub fn check_list_fixture(c: &lh_perceive::targets::Controls, files: &[String]) -> Vec<(String, bool, String)> {
+    let has = |role: &str, name: &str| c.items.iter().any(|i| i.role == role && i.name == name);
+    let listed: Vec<&str> = c.items.iter().filter(|i| i.role == "listitem").map(|i| i.name.as_str()).collect();
+    let missing: Vec<&String> = files.iter().filter(|f| !listed.contains(&f.as_str())).collect();
+    vec![
+        ("toolbar button New folder listed".into(), has("button", "New folder"), String::new()),
+        ("toolbar button Sort by name listed".into(), has("button", "Sort by name"), String::new()),
+        ("tabs Home/Share/View listed".into(), ["Home", "Share", "View"].iter().all(|n| has("tab", n)), String::new()),
+        ("every file is a list item".into(), missing.is_empty(), format!("missing {missing:?} of {}", files.len())),
+        ("search box listed".into(), c.items.iter().any(|i| i.role == "textbox" && i.name == "Search"), String::new()),
+    ]
+}
+
+/// RUNTIME ONLY: read the controls of two fixture windows from the
+/// background, timing each read: the small one (known controls, a password
+/// box whose value must never be read) and an Explorer-like one (toolbar,
+/// tabs, a details list of the real files in harness\fixtures).
+/// Neither takes the focus (WS_EX_NOACTIVATE), nothing is activated, no
+/// input is sent: windows are read by handle, and the receipt records that
+/// the foreground window did not change. Explorer itself is not used: it
+/// activates every window it opens (Sentinel 55dabc44: read from the
+/// background, else use our own fixture).
 pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String> {
     use lh_perceive::uia::window_controls;
     let budget = (crate::runtime::CONTROLS_MAX_NODES, crate::runtime::CONTROLS_BUDGET);
     let layout = lh_perceive::capture::enumerate()?;
     let m = *layout.monitors().iter().max_by_key(|m| m.left + m.width as i32).ok_or("no monitor")?;
     let (x, y) = (m.left + m.width as i32 - 480, m.top + m.height as i32 - 340);
+    let (lx, ly) = (m.left + m.width as i32 - 1160, m.top + m.height as i32 - 500);
     let err = std::env::temp_dir().join(format!("lh-controls-probe-{}.err", std::process::id()));
-    let fixture = root.join("harness").join("fixtures").join("controls-window.ps1");
-    let mut child = spawn_fixture(&fixture, &["-X".into(), x.to_string(), "-Y".into(), y.to_string(), "-Seconds".into(), "60".into()], &err)?;
-    let before: std::collections::HashSet<isize> = lh_act::guard::window_facts().iter().map(|w| w.hwnd).collect();
-    let mut explorer: Option<isize> = None;
+    let list_err = err.with_extension("list.err");
+    let fixtures = root.join("harness").join("fixtures");
+    let foreground_before = lh_perceive::focus::foreground();
+    let mut child = spawn_fixture(&fixtures.join("controls-window.ps1"), &["-X".into(), x.to_string(), "-Y".into(), y.to_string(), "-Seconds".into(), "60".into()], &err)?;
+    let mut list_child = match spawn_fixture(
+        &fixtures.join("list-window.ps1"),
+        &["-Folder".into(), fixtures.display().to_string(), "-X".into(), lx.to_string(), "-Y".into(), ly.to_string(), "-Seconds".into(), "60".into()],
+        &list_err,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = child.kill();
+            return Err(e);
+        }
+    };
     let result = (|| -> Result<PathBuf, String> {
         let hwnd = wait_for_window("LiteHands controls fixture", Duration::from_secs(20))
             .map_err(|e| format!("{e}; fixture said: {}", std::fs::read_to_string(&err).unwrap_or_default().trim()))?;
-        std::thread::sleep(Duration::from_millis(800));
+        let list_hwnd = wait_for_window("LiteHands list fixture", Duration::from_secs(20))
+            .map_err(|e| format!("{e}; list fixture said: {}", std::fs::read_to_string(&list_err).unwrap_or_default().trim()))?;
+        std::thread::sleep(Duration::from_millis(1200));
         let mut fixture_ms = Vec::new();
         let mut read = None;
         for _ in 0..10 {
@@ -934,34 +968,27 @@ pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String
         let shot = {
             let r = lh_perceive::focus::window_rect(hwnd).ok_or("no rect")?;
             let mon = *layout.monitors().iter().find(|mm| mm.contains(r.center().0, r.center().1)).ok_or("off screen")?;
-            let rgba = lh_perceive::capture::capture_monitor(&mon)?;
-            let (w, h, _) = lh_perceive::idle::downscale_jpeg(&mon, &rgba)?;
+            let (w, h) = lh_perceive::idle::model_size(mon.width, mon.height);
             Shot { monitor: mon, w, h, jpeg: Vec::new(), gray: None }
         };
         let (model_text, _) = lh_agent::controls::describe(&read, std::slice::from_ref(&shot));
         let _ = log.emit(Stage::Perceive, "probe_controls_fixture", json!({ "items": read.items.len(), "ms": fixture_ms, "checks": checks.iter().filter(|c| c.1).count() }));
 
-        // A real app: an Explorer window on harness\, opened and closed here.
-        let folder = root.join("harness");
-        std::process::Command::new(r"C:\Windows\explorer.exe").arg(format!("/n,{}", folder.display())).spawn().map_err(|e| format!("explorer: {e}"))?;
-        let until = Instant::now() + Duration::from_secs(20);
-        while explorer.is_none() && Instant::now() < until {
-            explorer = lh_act::guard::window_facts()
-                .into_iter()
-                .find(|w| !before.contains(&w.hwnd) && w.class == "CabinetWClass" && w.process == "explorer.exe")
-                .map(|w| w.hwnd);
-            std::thread::sleep(Duration::from_millis(150));
+        let files: Vec<String> = std::fs::read_dir(&fixtures)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        let mut list_ms = Vec::new();
+        let mut list_read = None;
+        for _ in 0..10 {
+            let c = window_controls(list_hwnd, budget.0, budget.1)?;
+            list_ms.push(c.ms);
+            list_read = Some(c);
         }
-        let ex = explorer.ok_or("the Explorer window did not open")?;
-        std::thread::sleep(Duration::from_millis(1500));
-        let mut explorer_ms = Vec::new();
-        let mut ex_read = None;
-        for _ in 0..5 {
-            let c = window_controls(ex, budget.0, budget.1)?;
-            explorer_ms.push(c.ms);
-            ex_read = Some(c);
-        }
-        let ex_read = ex_read.ok_or("no read")?;
+        let list_read = list_read.ok_or("no read")?;
+        let list_checks = check_list_fixture(&list_read, &files);
         let roles = |c: &lh_perceive::targets::Controls| {
             let mut m = std::collections::BTreeMap::<&str, usize>::new();
             for i in &c.items {
@@ -969,13 +996,18 @@ pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String
             }
             m
         };
+        let foreground_after = lh_perceive::focus::foreground();
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let rect = |r: Option<lh_perceive::focus::ScreenRect>| r.map(|r| [r.left, r.top, r.right, r.bottom]);
         let receipt = json!({
             "probe": "controls",
             "ts": lh_log::ts_now(),
             "app": exe,
             "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else { "other" },
             "budget": { "max_nodes": budget.0, "ms": budget.1.as_millis() as u64 },
+            "foreground_unchanged": rect(foreground_before) == rect(foreground_after),
+            "foreground_before": rect(foreground_before),
+            "foreground_after": rect(foreground_after),
             "fixture": {
                 "items": read.items.len(), "visited": read.visited, "note": read.note,
                 "read_ms": fixture_ms, "read_ms_p50": p50(fixture_ms.clone()),
@@ -983,12 +1015,15 @@ pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String
                 "all_ok": checks.iter().all(|c| c.1),
                 "model_text": model_text,
             },
-            "explorer": {
-                "folder": folder.display().to_string(),
-                "items": ex_read.items.len(), "visited": ex_read.visited, "note": ex_read.note,
-                "roles": roles(&ex_read),
-                "read_ms": explorer_ms, "read_ms_p50": p50(explorer_ms.clone()),
-                "names_sample": ex_read.items.iter().take(12).map(|i| format!("{} {:?}", i.role, i.name)).collect::<Vec<_>>(),
+            "list_fixture": {
+                "folder": fixtures.display().to_string(),
+                "files": files.len(),
+                "items": list_read.items.len(), "visited": list_read.visited, "note": list_read.note,
+                "roles": roles(&list_read),
+                "read_ms": list_ms, "read_ms_p50": p50(list_ms.clone()),
+                "checks": list_checks.iter().map(|(w, ok, d)| json!({ "check": w, "ok": ok, "detail": d })).collect::<Vec<_>>(),
+                "all_ok": list_checks.iter().all(|c| c.1),
+                "names_sample": list_read.items.iter().take(12).map(|i| format!("{} {:?}", i.role, i.name)).collect::<Vec<_>>(),
             },
         });
         let dir = root.join("harness").join("receipts");
@@ -998,12 +1033,12 @@ pub fn run_controls_probe(root: &Path, log: &Arc<Log>) -> Result<PathBuf, String
         let _ = log.emit(Stage::Perceive, "probe_end", json!({ "probe": "controls", "receipt": path.display().to_string() }));
         Ok(path)
     })();
-    if let Some(ex) = explorer {
-        lh_act::guard::close_window(ex);
+    for c in [&mut child, &mut list_child] {
+        let _ = c.kill();
+        let _ = c.wait();
     }
-    let _ = child.kill();
-    let _ = child.wait();
     let _ = std::fs::remove_file(&err);
+    let _ = std::fs::remove_file(&list_err);
     result
 }
 

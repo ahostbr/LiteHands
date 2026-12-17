@@ -49,6 +49,13 @@ fn cache_request(a: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheR
             UIA_HasKeyboardFocusPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_IsPasswordPropertyId,
+            // Caching a pattern does not cache its properties: without these
+            // CachedValue/CachedToggleState/CachedIsSelected come back empty
+            // (found by `--probe controls`, 2026-12-17: "Remember me" read
+            // unchecked-unknown, "Title" with no value).
+            UIA_ValueValuePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
         ] {
             c.AddProperty(p)?;
         }
