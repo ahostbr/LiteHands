@@ -14,9 +14,12 @@
 /// BGRA premultiplied buffer, row-major, `w` columns.
 pub type Buffer = Vec<u32>;
 
-/// Accent color for rings, borders and captions (documented choice; the
-/// driving indicator border is 3 px of this over every monitor).
-pub const ACCENT: (u8, u8, u8) = (88, 196, 255);
+/// Accent color for rings, borders and captions; the driving indicator
+/// border is 3 px of this over every monitor. Gold, from the highlights of
+/// pccontrol's gold arrow (assets/overlay/arrow-gold-64.png), so the frame
+/// matches the sprites (Ryan 2026-12-17: "make the screenlock for litehands
+/// gold, the overlay that displays not blue").
+pub const ACCENT: (u8, u8, u8) = (242, 194, 110);
 
 /// The action waiting for a yes (Confirm mode): amber, so it never reads as
 /// the driving border.
@@ -28,6 +31,212 @@ pub const DRIVING_CAPTION: &str = "LiteHands is driving — Shift+Esc to stop";
 pub const BORDER_THICKNESS: i32 = 3;
 pub const RING_RADIUS: i32 = 24;
 pub const RING_THICKNESS: i32 = 3;
+
+// ---------------------------------------------------------------------------
+// pccontrol's gold sprites (Ryan 2026-12-17: "reuse all the icons and things
+// we display in pccontrol"). Copied into assets/overlay from the sentinel
+// skill's cursors/ and embedded, so the shipped app never reads ~/.claude.
+// Sizes and timings are pccontrol's: badge 48 px for 900 ms, the gold marker
+// at a click for 1400 ms, the typing strip at 64 px below-right of the
+// pointer, the gold arrow-48 with its hotspot from cursors/manifest.json.
+// ---------------------------------------------------------------------------
+
+pub mod art {
+    pub const ARROW_GOLD_48: &[u8] = include_bytes!("../../../assets/overlay/arrow-gold-48.png");
+    pub const RING_64: &[u8] = include_bytes!("../../../assets/overlay/ring-64.png");
+    pub const TYPING_STRIP: &[u8] = include_bytes!("../../../assets/overlay/typing-strip.png");
+
+    /// The badge strip for an action (one 128x128 frame each).
+    pub fn badge(b: crate::actions::Badge) -> &'static [u8] {
+        use crate::actions::Badge::*;
+        match b {
+            Click => include_bytes!("../../../assets/overlay/click-badge.png"),
+            DoubleClick => include_bytes!("../../../assets/overlay/doubleclick-badge.png"),
+            RightClick => include_bytes!("../../../assets/overlay/rightclick-badge.png"),
+            Drag => include_bytes!("../../../assets/overlay/drag-badge.png"),
+            Scroll => include_bytes!("../../../assets/overlay/scroll-badge.png"),
+            Select => include_bytes!("../../../assets/overlay/select-badge.png"),
+            Close => include_bytes!("../../../assets/overlay/close-badge.png"),
+            Launch => include_bytes!("../../../assets/overlay/launch-badge.png"),
+            Inspect => include_bytes!("../../../assets/overlay/inspect-badge.png"),
+            Screenshot => include_bytes!("../../../assets/overlay/screenshot-badge.png"),
+        }
+    }
+}
+
+/// typing-strip.json: eight frames, 1.5 s a loop.
+pub const TYPING_FRAMES_MS: [u64; 8] = [190, 180, 190, 180, 190, 180, 190, 200];
+pub const TYPING_SIZE: u32 = 64;
+pub const BADGE_SIZE: u32 = 48;
+pub const BADGE_MS: u64 = 900;
+pub const MARKER_MS: u64 = 1400;
+/// cursors/manifest.json: arrow-gold-48 and ring-64 hotspots.
+pub const ARROW_HOTSPOT: (i32, i32) = (8, 3);
+pub const RING_HOTSPOT: (i32, i32) = (32, 32);
+/// The typing strip sits just below-right of the pointer (pccontrol); a badge
+/// sits up-right of its target, so the two never cover each other.
+pub const BESIDE: (i32, i32) = (18, 18);
+pub const BADGE_AT: (i32, i32) = (18, -18 - BADGE_SIZE as i32);
+
+/// A decoded sprite: straight RGBA, row-major.
+#[derive(Clone, Debug)]
+pub struct Sprite {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<[u8; 4]>,
+}
+
+impl Sprite {
+    /// Decode a PNG, scaled to `size` when given.
+    pub fn from_png(bytes: &[u8], size: Option<(u32, u32)>) -> Result<Self, String> {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .map_err(|e| format!("sprite: {e}"))?
+            .to_rgba8();
+        let img = match size {
+            Some((w, h)) if (w, h) != img.dimensions() => {
+                image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+            }
+            _ => img,
+        };
+        let (w, h) = img.dimensions();
+        Ok(Self { w: w as usize, h: h as usize, rgba: img.pixels().map(|p| p.0).collect() })
+    }
+}
+
+/// Composite columns `sx..sx + sw` of `s` over `buf` (`w` x `h`), top-left
+/// at (x, y).
+#[allow(clippy::too_many_arguments)]
+pub fn blit(buf: &mut [u32], w: usize, h: usize, s: &Sprite, sx: usize, sw: usize, x: i32, y: i32) {
+    for row in 0..s.h {
+        let ty = y + row as i32;
+        if ty < 0 || ty as usize >= h {
+            continue;
+        }
+        for col in 0..sw.min(s.w.saturating_sub(sx)) {
+            let p = s.rgba[row * s.w + sx + col];
+            if p[3] > 0 {
+                blend_pixel(buf, w, x + col as i32, ty, (p[0], p[1], p[2], p[3]));
+            }
+        }
+    }
+}
+
+/// The frame of a looping strip `elapsed_ms` into it.
+pub fn frame_at(durations: &[u64], elapsed_ms: u64) -> usize {
+    let total: u64 = durations.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let mut t = elapsed_ms % total;
+    for (i, d) in durations.iter().enumerate() {
+        if t < *d {
+            return i;
+        }
+        t -= d;
+    }
+    durations.len() - 1
+}
+
+/// Every image the user can replace (Ryan 2026-12-17: "allow the user to set
+/// there own images"), by key: the pointer arrow, the click marker, the
+/// typing strip and one badge per action.
+pub fn image_keys() -> Vec<String> {
+    let mut keys = vec!["arrow".to_string(), "ring".to_string(), "typing".to_string()];
+    keys.extend(crate::actions::Badge::ALL.iter().map(|b| format!("badge-{}", b.name())));
+    keys
+}
+
+/// The built-in image for `key`.
+pub fn default_image(key: &str) -> Option<&'static [u8]> {
+    match key {
+        "arrow" => Some(art::ARROW_GOLD_48),
+        "ring" => Some(art::RING_64),
+        "typing" => Some(art::TYPING_STRIP),
+        _ => {
+            let name = key.strip_prefix("badge-")?;
+            crate::actions::Badge::ALL.iter().find(|b| b.name() == name).map(|b| art::badge(*b))
+        }
+    }
+}
+
+/// The size an image is drawn at: any picture the user gives is scaled to it.
+pub fn image_size(key: &str) -> (u32, u32) {
+    match key {
+        "arrow" => (48, 48),
+        "ring" => (64, 64),
+        "typing" => (TYPING_SIZE * TYPING_FRAMES_MS.len() as u32, TYPING_SIZE),
+        _ => (BADGE_SIZE, BADGE_SIZE),
+    }
+}
+
+/// Every sprite the overlay draws, decoded once at its size.
+pub struct Art {
+    pub arrow: Sprite,
+    pub ring: Sprite,
+    /// Eight frames side by side, each `TYPING_SIZE` square.
+    pub typing: Sprite,
+    pub badges: Vec<(crate::actions::Badge, Sprite)>,
+}
+
+impl Art {
+    /// The default theme: pccontrol's gold set.
+    pub fn load() -> Result<Self, String> {
+        let (art, errors) = Self::load_with(&|_| None)?;
+        match errors.first() {
+            Some(e) => Err(e.clone()),
+            None => Ok(art),
+        }
+    }
+
+    /// The user's own images where `custom` has one for a key, the defaults
+    /// elsewhere. A picture that does not decode falls back to the default
+    /// and is named in the returned errors.
+    pub fn load_with(custom: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(Self, Vec<String>), String> {
+        let mut errors = Vec::new();
+        let mut get = |key: &str| -> Result<Sprite, String> {
+            let size = Some(image_size(key));
+            if let Some(bytes) = custom(key) {
+                match Sprite::from_png(&bytes, size) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => errors.push(format!("{key}: {e}; using the default")),
+                }
+            }
+            Sprite::from_png(default_image(key).ok_or(format!("no image {key}"))?, size)
+        };
+        let art = Self {
+            arrow: get("arrow")?,
+            ring: get("ring")?,
+            typing: get("typing")?,
+            badges: crate::actions::Badge::ALL
+                .iter()
+                .map(|b| get(&format!("badge-{}", b.name())).map(|s| (*b, s)))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok((art, errors))
+    }
+
+    pub fn badge(&self, b: crate::actions::Badge) -> &Sprite {
+        &self.badges.iter().find(|(k, _)| *k == b).expect("every badge is loaded").1
+    }
+}
+
+/// What the user themes (Ryan 2026-12-17: "screenlock border color and
+/// opacity"): the driving border's colour and opacity, and the sprites.
+pub struct OverlayTheme {
+    pub border: (u8, u8, u8),
+    pub opacity: u8,
+    pub art: Art,
+}
+
+/// "#rrggbb" -> (r, g, b).
+pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
 
 pub fn clear(buf: &mut Buffer) {
     for px in buf.iter_mut() {
@@ -129,15 +338,31 @@ pub fn rect_outline(
     t: i32,
     color: (u8, u8, u8),
 ) {
+    rect_outline_alpha(buf, w, h, x, y, bw, bh, t, (color.0, color.1, color.2, 255));
+}
+
+/// [`rect_outline`] at an opacity: the driving border's (user setting).
+#[allow(clippy::too_many_arguments)]
+pub fn rect_outline_alpha(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    bw: i32,
+    bh: i32,
+    t: i32,
+    rgba: (u8, u8, u8, u8),
+) {
     for i in 0..t {
         // top / bottom / left / right edges
         for dx in 0..bw {
-            put_pixel(buf, w, x + dx, y + i, (color.0, color.1, color.2, 255));
-            put_pixel(buf, w, x + dx, y + bh - 1 - i, (color.0, color.1, color.2, 255));
+            put_pixel(buf, w, x + dx, y + i, rgba);
+            put_pixel(buf, w, x + dx, y + bh - 1 - i, rgba);
         }
         for dy in 0..bh {
-            put_pixel(buf, w, x + i, y + dy, (color.0, color.1, color.2, 255));
-            put_pixel(buf, w, x + bw - 1 - i, y + dy, (color.0, color.1, color.2, 255));
+            put_pixel(buf, w, x + i, y + dy, rgba);
+            put_pixel(buf, w, x + bw - 1 - i, y + dy, rgba);
         }
     }
     let _ = h;
@@ -258,6 +483,89 @@ mod tests {
     }
 
     #[test]
+    fn the_accent_is_gold_not_blue() {
+        let (r, g, b) = ACCENT;
+        assert!(r > g && g > b && b < 150, "gold: red over green over a low blue, got {ACCENT:?}");
+    }
+
+    #[test]
+    fn every_pccontrol_sprite_decodes_at_its_size() {
+        let art = Art::load().expect("embedded sprites decode");
+        assert_eq!((art.arrow.w, art.arrow.h), (48, 48));
+        assert_eq!((art.ring.w, art.ring.h), (64, 64));
+        assert_eq!((art.typing.w, art.typing.h), (64 * 8, 64), "eight frames at 64 px");
+        assert_eq!(art.badges.len(), crate::actions::Badge::ALL.len());
+        for (b, s) in &art.badges {
+            assert_eq!((s.w, s.h), (48, 48), "{b:?}");
+            assert!(s.rgba.iter().any(|p| p[3] > 200), "{b:?} has ink");
+        }
+        assert!(art.arrow.rgba.iter().any(|p| p[3] > 200 && p[0] > p[2]), "the arrow is gold");
+    }
+
+    #[test]
+    fn a_users_image_replaces_one_sprite_and_a_bad_one_falls_back() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let custom = |k: &str| match k {
+            "badge-click" => Some(png.clone()),
+            "ring" => Some(b"not a png".to_vec()),
+            _ => None,
+        };
+        let (art, errors) = Art::load_with(&custom).unwrap();
+        let click = art.badge(crate::actions::Badge::Click);
+        assert_eq!((click.w, click.h), (48, 48), "scaled to the badge size");
+        assert!(click.rgba.iter().all(|p| *p == [255, 0, 0, 255]), "the user's picture");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("ring"), "{errors:?}");
+        assert_eq!((art.ring.w, art.ring.h), (64, 64), "a bad picture keeps the default");
+        assert_eq!(image_keys().len(), 13);
+        for k in image_keys() {
+            assert!(default_image(&k).is_some(), "{k} has a default");
+        }
+        assert_eq!(parse_hex("#f2c26e"), Some((242, 194, 110)));
+        assert_eq!(parse_hex("blue"), None);
+    }
+
+    #[test]
+    fn a_see_through_border_keeps_its_colour_at_its_opacity() {
+        let mut buf = vec![0u32; 10 * 10];
+        rect_outline_alpha(&mut buf, 10, 10, 0, 0, 10, 10, 1, (242, 194, 110, 128));
+        assert_eq!(alpha_at(&buf, 10, 0, 0), 128);
+        assert_eq!(alpha_at(&buf, 10, 5, 5), 0, "inside stays clear");
+    }
+
+    #[test]
+    fn blit_composites_one_frame_and_clips_at_the_edges() {
+        let s = Sprite {
+            w: 4,
+            h: 1,
+            rgba: vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [9, 9, 9, 0]],
+        };
+        let mut buf = vec![0u32; 3 * 2];
+        // Frame 1 of 2 (columns 2..4): blue, then a transparent pixel.
+        blit(&mut buf, 3, 2, &s, 2, 2, 0, 1);
+        assert_eq!(buf[3], 0xFF_00_00_FF, "blue, opaque, BGRA");
+        assert_eq!(buf[4], 0, "transparent pixels leave the buffer alone");
+        // Off the left and bottom edges: nothing wraps or panics.
+        blit(&mut buf, 3, 2, &s, 0, 2, -1, 5);
+        blit(&mut buf, 3, 2, &s, 0, 2, -1, 0);
+        assert_eq!(buf[0], 0xFF_00_FF_00, "only the green column lands at x 0");
+    }
+
+    #[test]
+    fn the_typing_strip_follows_its_frame_durations() {
+        assert_eq!(frame_at(&TYPING_FRAMES_MS, 0), 0);
+        assert_eq!(frame_at(&TYPING_FRAMES_MS, 189), 0);
+        assert_eq!(frame_at(&TYPING_FRAMES_MS, 190), 1);
+        assert_eq!(frame_at(&TYPING_FRAMES_MS, 1499), 7);
+        assert_eq!(frame_at(&TYPING_FRAMES_MS, 1500), 0, "it loops every 1.5 s");
+        assert_eq!(crate::actions::typing_ms(0), 1500, "at least one loop");
+        assert_eq!(crate::actions::typing_ms(200), 3400);
+    }
+
+    #[test]
     fn line_and_arrow_land_on_endpoints() {
         let w = 64;
         let mut buf = vec![0; w * w];
@@ -276,10 +584,11 @@ mod tests {
 
 #[cfg(windows)]
 mod window {
-    use super::{ACCENT, Buffer, DRIVING_CAPTION, PENDING_COLOR};
-    use crate::actions::{Mark, MarkKind, PendingAction};
+    use super::{ACCENT, Art, Buffer, DRIVING_CAPTION, PENDING_COLOR};
+    use crate::actions::{Badge, Mark, MarkKind, PendingAction};
     use lh_perceive::monitors::Monitor;
     use std::sync::OnceLock;
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -330,6 +639,14 @@ mod window {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    /// An action's gold badge (and, for a click, the gold marker) until `until`.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Flash {
+        pub badge: Badge,
+        pub at: (i32, i32),
+        pub until: Instant,
+    }
+
     /// What the overlay shows.
     #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Scene {
@@ -337,11 +654,19 @@ mod window {
         pub pending: Option<PendingAction>,
         pub pointer: Option<(i32, i32)>,
         pub marks: Vec<Mark>,
+        pub flashes: Vec<Flash>,
+        /// The typing strip: (started, until).
+        pub typing: Option<(Instant, Instant)>,
     }
 
     impl Scene {
         pub fn is_empty(&self) -> bool {
-            !self.driving && self.pending.is_none() && self.pointer.is_none() && self.marks.is_empty()
+            !self.driving
+                && self.pending.is_none()
+                && self.pointer.is_none()
+                && self.marks.is_empty()
+                && self.flashes.is_empty()
+                && self.typing.is_none()
         }
     }
 
@@ -361,6 +686,12 @@ mod window {
         bmp: *mut std::ffi::c_void,
         bits: *mut u32,
         visible: bool,
+        /// pccontrol's sprites; `None` only if they failed to decode (the
+        /// overlay then draws its plain gold shapes).
+        art: Option<Art>,
+        /// The driving border: colour and opacity (theme settings).
+        border: (u8, u8, u8),
+        opacity: u8,
     }
 
     impl Overlay {
@@ -438,7 +769,17 @@ mod window {
                 bmp,
                 bits: bits as *mut u32,
                 visible: false,
+                art: Art::load().ok(),
+                border: ACCENT,
+                opacity: 255,
             })
+        }
+
+        /// The user's theme: border colour and opacity, and the sprites.
+        pub fn set_theme(&mut self, theme: super::OverlayTheme) {
+            self.border = theme.border;
+            self.opacity = theme.opacity;
+            self.art = Some(theme.art);
         }
 
         /// Screen coords -> buffer coords.
@@ -468,7 +809,8 @@ mod window {
                 // T3.2: 3 px accent border around EVERY monitor.
                 for m in self.monitors.clone() {
                     let (lx, ly) = self.local(m.left, m.top);
-                    super::rect_outline(
+                    let (r, g, b) = self.border;
+                    super::rect_outline_alpha(
                         &mut self.buf,
                         self.w,
                         self.h,
@@ -477,15 +819,48 @@ mod window {
                         m.width as i32,
                         m.height as i32,
                         super::BORDER_THICKNESS,
-                        ACCENT,
+                        (r, g, b, self.opacity),
                     );
                 }
-                self.caption(centre_x, caption_y, DRIVING_CAPTION, ACCENT);
+                self.caption(centre_x, caption_y, DRIVING_CAPTION, self.border);
                 caption_y += 48;
+            }
+            let now = Instant::now();
+            for flash in &scene.flashes {
+                let (lx, ly) = self.local(flash.at.0, flash.at.1);
+                if let Some(art) = &self.art {
+                    if flash.badge.is_click() {
+                        let (hx, hy) = super::RING_HOTSPOT;
+                        super::blit(&mut self.buf, self.w, self.h, &art.ring, 0, art.ring.w, lx - hx, ly - hy);
+                    }
+                    let s = art.badge(flash.badge);
+                    super::blit(&mut self.buf, self.w, self.h, s, 0, s.w, lx + super::BADGE_AT.0, ly + super::BADGE_AT.1);
+                } else if flash.badge.is_click() {
+                    super::ring(&mut self.buf, self.w, lx, ly, super::RING_RADIUS, super::RING_THICKNESS, ACCENT);
+                }
             }
             if let Some((x, y)) = scene.pointer {
                 let (lx, ly) = self.local(x, y);
-                super::ring(&mut self.buf, self.w, lx, ly, super::RING_RADIUS, super::RING_THICKNESS, ACCENT);
+                match &self.art {
+                    Some(art) => {
+                        let (hx, hy) = super::ARROW_HOTSPOT;
+                        super::blit(&mut self.buf, self.w, self.h, &art.arrow, 0, art.arrow.w, lx - hx, ly - hy);
+                    }
+                    None => super::ring(&mut self.buf, self.w, lx, ly, super::RING_RADIUS, super::RING_THICKNESS, ACCENT),
+                }
+            }
+            if let (Some((started, _)), Some(art)) = (scene.typing, &self.art) {
+                // Below-right of the pointer; under the caption when it is unknown.
+                let (lx, ly) = match scene.pointer {
+                    Some((x, y)) => {
+                        let (lx, ly) = self.local(x, y);
+                        (lx + super::BESIDE.0, ly + super::BESIDE.1)
+                    }
+                    None => (centre_x - super::TYPING_SIZE as i32 / 2, caption_y),
+                };
+                let frame = super::frame_at(&super::TYPING_FRAMES_MS, now.duration_since(started).as_millis() as u64);
+                let fw = super::TYPING_SIZE as usize;
+                super::blit(&mut self.buf, self.w, self.h, &art.typing, frame * fw, fw, lx, ly);
             }
             for mark in &scene.marks {
                 let (ax, ay) = self.local(mark.at.0, mark.at.1);
@@ -626,7 +1001,7 @@ mod window {
 }
 
 #[cfg(windows)]
-pub use window::{Overlay, Scene};
+pub use window::{Flash, Overlay, Scene};
 
 // ---------------------------------------------------------------------------
 // The overlay as the app's Surface: one thread owns the window
@@ -634,18 +1009,29 @@ pub use window::{Overlay, Scene};
 
 #[cfg(windows)]
 mod surface {
+    use super::window::Flash;
     use super::{Overlay, Scene};
-    use crate::actions::{Mark, PendingAction, Surface};
+    use crate::actions::{Badge, Mark, PendingAction, Surface};
     use lh_log::{Log, Stage};
     use serde_json::json;
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     enum Cmd {
         Driving(bool),
         Pending(Option<PendingAction>),
         Pointer(Option<(i32, i32)>),
         Mark(Mark),
+        Action(Badge, Option<(i32, i32)>),
+        Typing(u64),
+        Theme(Box<super::OverlayTheme>),
+    }
+
+    /// Where the mouse is now, for a badge with no point of its own.
+    fn cursor() -> Option<(i32, i32)> {
+        use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let mut p = POINT { x: 0, y: 0 };
+        (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
     }
 
     /// Marks kept at once; the oldest goes first.
@@ -680,6 +1066,11 @@ mod surface {
                 .map_err(|_| "the overlay window did not come up in 5 s".to_string())??;
             Ok(Arc::new(Self { tx }))
         }
+
+        /// Apply the user's theme; the next frame draws with it.
+        pub fn set_theme(&self, theme: super::OverlayTheme) {
+            let _ = self.tx.send(Cmd::Theme(Box::new(theme)));
+        }
     }
 
     impl Surface for OverlaySurface {
@@ -695,16 +1086,25 @@ mod surface {
         fn mark(&self, mark: &Mark) {
             let _ = self.tx.send(Cmd::Mark(mark.clone()));
         }
+        fn action(&self, badge: Badge, at: Option<(i32, i32)>) {
+            let _ = self.tx.send(Cmd::Action(badge, at));
+        }
+        fn typing(&self, ms: u64) {
+            let _ = self.tx.send(Cmd::Typing(ms));
+        }
     }
 
     fn run(mut overlay: Overlay, rx: mpsc::Receiver<Cmd>, log: Arc<Log>) {
         let mut scene = Scene::default();
+        let mut shown_frame = None;
         loop {
             let first = match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
+            let now = Instant::now();
+            let mut changed = first.is_some();
             if let Some(cmd) = first {
                 // Apply everything queued, then draw once.
                 for cmd in std::iter::once(cmd).chain(rx.try_iter()) {
@@ -712,9 +1112,11 @@ mod surface {
                         Cmd::Driving(on) => {
                             scene.driving = on;
                             if !on {
-                                // The task is over: its pointer and marks go too.
+                                // The task is over: its pointer, marks and badges go too.
                                 scene.pointer = None;
                                 scene.marks.clear();
+                                scene.flashes.clear();
+                                scene.typing = None;
                             }
                         }
                         Cmd::Pending(action) => scene.pending = action,
@@ -725,8 +1127,31 @@ mod surface {
                             }
                             scene.marks.push(mark);
                         }
+                        Cmd::Action(badge, at) => {
+                            if let Some(at) = at.or(scene.pointer).or_else(cursor) {
+                                let ms = if badge.is_click() { super::MARKER_MS } else { super::BADGE_MS };
+                                scene.flashes.retain(|f| f.at != at);
+                                scene.flashes.push(Flash { badge, at, until: now + Duration::from_millis(ms) });
+                            }
+                        }
+                        Cmd::Typing(ms) => scene.typing = Some((now, now + Duration::from_millis(ms))),
+                        Cmd::Theme(theme) => overlay.set_theme(*theme),
                     }
                 }
+            }
+            // Badges and the typing strip run out on their own; the strip
+            // redraws only when its frame changes.
+            let before = (scene.flashes.len(), scene.typing.is_some());
+            scene.flashes.retain(|f| f.until > now);
+            if scene.typing.is_some_and(|(_, until)| until <= now) {
+                scene.typing = None;
+            }
+            let frame = scene
+                .typing
+                .map(|(s, _)| super::frame_at(&super::TYPING_FRAMES_MS, now.duration_since(s).as_millis() as u64));
+            changed |= before != (scene.flashes.len(), scene.typing.is_some()) || frame != shown_frame;
+            if changed {
+                shown_frame = frame;
                 if let Err(e) = overlay.render(&scene) {
                     let _ = log.emit(Stage::Task, "overlay_error", json!({ "error": e }));
                 }

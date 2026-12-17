@@ -5,3 +5,5 @@ harness/downloads/
 # installer build inputs and outputs (scripts/stage_ffmpeg.py; release zip)
 app/src-tauri/ffmpeg/
 release/
+# Agent handoffs and inbox notes are not product (Sentinel a2049c8c).
+.agents/

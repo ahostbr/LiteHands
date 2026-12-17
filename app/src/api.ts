@@ -125,6 +125,99 @@ export async function postMode(body: Record<string, unknown>): Promise<{ ok: boo
   return json(r);
 }
 
+// -- Settings > Theme and About ------------------------------------------------
+
+export interface ThemeImage {
+  key: string;
+  label: string;
+  width: number;
+  height: number;
+  custom: boolean;
+}
+
+export interface Theme {
+  border_color: string;
+  border_opacity: number;
+  default_border_color: string;
+  images: ThemeImage[];
+  ok?: boolean;
+  error?: string;
+}
+
+export interface About {
+  app_name: string;
+  app_description: string;
+  version: string;
+  commit: string;
+  build_date: string;
+  platform: string;
+  license: string;
+  links: { label: string; target: string }[];
+}
+
+export interface UpdateCheck {
+  current?: string;
+  latest?: string;
+  update_available?: boolean;
+  download?: string;
+  ok?: boolean;
+  error?: string;
+}
+
+export async function getTheme(): Promise<Theme> {
+  return json<Theme>(await fetch(`${API}/theme`, { headers: headers() }));
+}
+
+export async function postTheme(patch: { border_color?: string; border_opacity?: number }): Promise<Theme> {
+  const r = await fetch(`${API}/theme`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return answer<Theme>(r);
+}
+
+export async function resetTheme(): Promise<Theme> {
+  return answer<Theme>(await fetch(`${API}/theme/reset`, { method: "POST", headers: headers() }));
+}
+
+/** The image the overlay draws for `key`: the user's own, else the default. */
+export async function themeImage(key: string): Promise<Blob> {
+  const r = await fetch(`${API}/theme/image/${key}?t=${Date.now()}`, { headers: headers() });
+  if (!r.ok) throw new Error(`theme image ${key}: HTTP ${r.status}`);
+  return r.blob();
+}
+
+export async function uploadThemeImage(key: string, file: Blob): Promise<Theme> {
+  const r = await fetch(`${API}/theme/image/${key}`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/octet-stream" },
+    body: file,
+  });
+  return answer<Theme>(r);
+}
+
+export async function resetThemeImage(key: string): Promise<Theme> {
+  return answer<Theme>(await fetch(`${API}/theme/image/${key}/reset`, { method: "POST", headers: headers() }));
+}
+
+export async function getAbout(): Promise<About> {
+  return json<About>(await fetch(`${API}/about`, { headers: headers() }));
+}
+
+export async function openTarget(target: string): Promise<{ ok: boolean; error?: string }> {
+  const r = await fetch(`${API}/open`, {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  });
+  return answer(r);
+}
+
+export async function checkUpdate(): Promise<UpdateCheck> {
+  return answer<UpdateCheck>(await fetch(`${API}/update`, { headers: headers() }));
+}
+
 export async function fetchFrame(monitor: number): Promise<Blob> {
   const r = await fetch(`${API}/frame/${monitor}?t=${Date.now()}`, { headers: headers() });
   if (!r.ok) throw new Error(`frame ${monitor}: HTTP ${r.status}`);

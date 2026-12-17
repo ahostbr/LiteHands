@@ -1,0 +1,409 @@
+{
+  "sprites": [
+    {
+      "file": "arrow-32.png",
+      "kind": "arrow",
+      "size": 32,
+      "hotspot": {
+        "x": 8,
+        "y": 3
+      }
+    },
+    {
+      "file": "arrow-48.png",
+      "kind": "arrow",
+      "size": 48,
+      "hotspot": {
+        "x": 10,
+        "y": 3
+      }
+    },
+    {
+      "file": "arrow-64.png",
+      "kind": "arrow",
+      "size": 64,
+      "hotspot": {
+        "x": 14,
+        "y": 3
+      }
+    },
+    {
+      "file": "hand-32.png",
+      "kind": "hand",
+      "size": 32,
+      "hotspot": {
+        "x": 13,
+        "y": 3
+      }
+    },
+    {
+      "file": "hand-48.png",
+      "kind": "hand",
+      "size": 48,
+      "hotspot": {
+        "x": 19,
+        "y": 3
+      }
+    },
+    {
+      "file": "hand-64.png",
+      "kind": "hand",
+      "size": 64,
+      "hotspot": {
+        "x": 25,
+        "y": 3
+      }
+    },
+    {
+      "file": "ibeam-32.png",
+      "kind": "ibeam",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "ibeam-48.png",
+      "kind": "ibeam",
+      "size": 48,
+      "hotspot": {
+        "x": 23,
+        "y": 24
+      }
+    },
+    {
+      "file": "ibeam-64.png",
+      "kind": "ibeam",
+      "size": 64,
+      "hotspot": {
+        "x": 31,
+        "y": 32
+      }
+    },
+    {
+      "file": "arrow-gold-32.png",
+      "kind": "arrow-gold",
+      "size": 32,
+      "hotspot": {
+        "x": 6,
+        "y": 3
+      }
+    },
+    {
+      "file": "arrow-gold-48.png",
+      "kind": "arrow-gold",
+      "size": 48,
+      "hotspot": {
+        "x": 8,
+        "y": 3
+      }
+    },
+    {
+      "file": "arrow-gold-64.png",
+      "kind": "arrow-gold",
+      "size": 64,
+      "hotspot": {
+        "x": 10,
+        "y": 4
+      }
+    },
+    {
+      "file": "click-64.png",
+      "kind": "click",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "click-48.png",
+      "kind": "click",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "click-32.png",
+      "kind": "click",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "doubleclick-64.png",
+      "kind": "doubleclick",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "doubleclick-48.png",
+      "kind": "doubleclick",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "doubleclick-32.png",
+      "kind": "doubleclick",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "rightclick-64.png",
+      "kind": "rightclick",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "rightclick-48.png",
+      "kind": "rightclick",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "rightclick-32.png",
+      "kind": "rightclick",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "drag-64.png",
+      "kind": "drag",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "drag-48.png",
+      "kind": "drag",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "drag-32.png",
+      "kind": "drag",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "scroll-64.png",
+      "kind": "scroll",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "scroll-48.png",
+      "kind": "scroll",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "scroll-32.png",
+      "kind": "scroll",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "inspect-64.png",
+      "kind": "inspect",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "inspect-48.png",
+      "kind": "inspect",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "inspect-32.png",
+      "kind": "inspect",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "select-64.png",
+      "kind": "select",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "select-48.png",
+      "kind": "select",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "select-32.png",
+      "kind": "select",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "screenshot-64.png",
+      "kind": "screenshot",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "screenshot-48.png",
+      "kind": "screenshot",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "screenshot-32.png",
+      "kind": "screenshot",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "launch-64.png",
+      "kind": "launch",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "launch-48.png",
+      "kind": "launch",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "launch-32.png",
+      "kind": "launch",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "ring-64.png",
+      "kind": "ring",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "ring-48.png",
+      "kind": "ring",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "ring-32.png",
+      "kind": "ring",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    },
+    {
+      "file": "close-64.png",
+      "kind": "close",
+      "size": 64,
+      "hotspot": {
+        "x": 32,
+        "y": 32
+      }
+    },
+    {
+      "file": "close-48.png",
+      "kind": "close",
+      "size": 48,
+      "hotspot": {
+        "x": 24,
+        "y": 24
+      }
+    },
+    {
+      "file": "close-32.png",
+      "kind": "close",
+      "size": 32,
+      "hotspot": {
+        "x": 16,
+        "y": 16
+      }
+    }
+  ]
+}

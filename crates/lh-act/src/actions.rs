@@ -107,6 +107,68 @@ pub trait Surface: Send + Sync {
     fn pointer(&self, _at: Option<(i32, i32)>) {}
     /// A mark the model drew; it stays until the task ends.
     fn mark(&self, _mark: &Mark) {}
+    /// pccontrol's progress display (Ryan 2026-09-09: "the images are meant
+    /// to be a 'progress' display"): the action's gold badge at `at` (beside
+    /// the pointer when `None`); a click also flashes the gold marker there.
+    fn action(&self, _badge: Badge, _at: Option<(i32, i32)>) {}
+    /// The typing strip beside the pointer for `ms`, before text goes in.
+    fn typing(&self, _ms: u64) {}
+}
+
+/// The gold action badges (assets/overlay/<name>-badge.png, pccontrol's set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Badge {
+    Click,
+    DoubleClick,
+    RightClick,
+    Drag,
+    Scroll,
+    Select,
+    Close,
+    Launch,
+    Inspect,
+    Screenshot,
+}
+
+impl Badge {
+    pub const ALL: [Badge; 10] = [
+        Badge::Click,
+        Badge::DoubleClick,
+        Badge::RightClick,
+        Badge::Drag,
+        Badge::Scroll,
+        Badge::Select,
+        Badge::Close,
+        Badge::Launch,
+        Badge::Inspect,
+        Badge::Screenshot,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Badge::Click => "click",
+            Badge::DoubleClick => "doubleclick",
+            Badge::RightClick => "rightclick",
+            Badge::Drag => "drag",
+            Badge::Scroll => "scroll",
+            Badge::Select => "select",
+            Badge::Close => "close",
+            Badge::Launch => "launch",
+            Badge::Inspect => "inspect",
+            Badge::Screenshot => "screenshot",
+        }
+    }
+
+    /// A click marker flashes with it (pccontrol: click, dblclick, rclick).
+    pub fn is_click(self) -> bool {
+        matches!(self, Badge::Click | Badge::DoubleClick | Badge::RightClick)
+    }
+}
+
+/// How long the typing strip plays for `chars` characters: at least one
+/// loop (1.5 s), longer for long text (pccontrol `_typing_ms`).
+pub fn typing_ms(chars: usize) -> u64 {
+    (400 + 15 * chars as u64).max(1500)
 }
 
 #[derive(Default)]
@@ -217,6 +279,7 @@ impl ActionRunner {
             self.log_act(events::FOCUS, json!({ "hwnd": hwnd, "title": title }))?;
             desk.bring_forward(hwnd)
         })?;
+        self.with_surface(|s| s.action(Badge::Select, None));
         Ok(title)
     }
 
@@ -488,7 +551,17 @@ impl ActionRunner {
                 self.inject(InputEvent::Mouse(MouseEvent::Up { button }))?;
             }
             Ok(())
-        })
+        })?;
+        self.show_click(Badge::DoubleClick, x, y);
+        Ok(())
+    }
+
+    /// The pointer moves to a click, and the click's badge and marker show.
+    fn show_click(&self, badge: Badge, x: i32, y: i32) {
+        self.with_surface(|s| {
+            s.pointer(Some((x, y)));
+            s.action(badge, Some((x, y)));
+        });
     }
 
     /// Press at `from`, move to `to` in steps (apps need to see motion to
@@ -523,6 +596,12 @@ impl ActionRunner {
             // Never leave the button down; a halt's own hook does this too.
             let _ = self.backend.release_held();
         }
+        if rest.is_ok() {
+            self.with_surface(|s| {
+                s.pointer(Some(to));
+                s.action(Badge::Drag, Some(to));
+            });
+        }
         rest
     }
 
@@ -553,13 +632,18 @@ impl ActionRunner {
             self.inject(InputEvent::Mouse(MouseEvent::Move { x, y }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Down { button }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Up { button }))
-        })
+        })?;
+        // pccontrol maps a middle click to the right-click badge too.
+        self.show_click(if button == Button::Left { Badge::Click } else { Badge::RightClick }, x, y);
+        Ok(())
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
         self.guarded(|g| g.check_foreground())?;
         self.approve_step("type", format!("type {text:?}"), None, Risky::Type(text))?;
         self.safety.act(|| self.log_act(events::TYPE, json!({ "text": text })))?;
+        // pccontrol plays the typing strip before the text goes in.
+        self.with_surface(|s| s.typing(typing_ms(text.chars().count())));
         // One gate per character: a halt stops the rest of a long text, and
         // focus moving to a protected window mid-text stops it too.
         for c in text.chars() {
@@ -581,7 +665,9 @@ impl ActionRunner {
         self.safety.act(|| {
             self.log_act(events::SCROLL, json!({ "amount": amount }))?;
             self.inject(InputEvent::Mouse(MouseEvent::Scroll { amount }))
-        })
+        })?;
+        self.with_surface(|s| s.action(Badge::Scroll, to));
+        Ok(())
     }
 
     /// Key chord: pressed together in order, released in reverse.
@@ -589,6 +675,8 @@ impl ActionRunner {
         let names: Vec<String> = vks.iter().map(|vk| format!("0x{vk:02X}")).collect();
         self.guarded(|g| g.check_foreground())?;
         self.approve_step("key", format!("press keys {}", names.join("+")), None, Risky::Keys(vks))?;
+        // pccontrol plays the typing strip for a keypress too.
+        self.with_surface(|s| s.typing(typing_ms(0)));
         self.safety.act(|| {
             self.log_act(events::KEY, json!({ "vks": vks }))?;
             let pressed: Result<(), String> =
@@ -843,7 +931,18 @@ mod tests {
             .unwrap();
         runner.point(9, 9).unwrap();
         assert_eq!(backend.recorded().len(), before + 1, "draw sends no input; point moves once");
-        assert_eq!(*surface.seen.lock().unwrap(), vec!["mark arrow here", "pointer 9,9"]);
+        assert_eq!(
+            *surface.seen.lock().unwrap(),
+            vec![
+                "pointer 5,6",
+                "badge doubleclick Some((5, 6))",
+                "pointer 80,40",
+                "badge drag Some((80, 40))",
+                "mark arrow here",
+                "pointer 9,9",
+            ],
+            "pccontrol's progress display: the pointer follows, each action shows its badge"
+        );
         let text = std::fs::read_to_string(log.path()).unwrap();
         for event in ["\"drag\"", "\"draw\"", "\"count\":2"] {
             assert!(text.contains(event), "missing {event}");
@@ -876,6 +975,23 @@ mod tests {
             let label = mark.label.clone().unwrap_or_default();
             self.seen.lock().unwrap().push(format!("mark {} {label}", mark.kind.name()));
         }
+        fn action(&self, badge: Badge, at: Option<(i32, i32)>) {
+            self.seen.lock().unwrap().push(format!("badge {} {at:?}", badge.name()));
+        }
+        fn typing(&self, ms: u64) {
+            self.seen.lock().unwrap().push(format!("typing {ms}"));
+        }
+    }
+
+    #[test]
+    fn typing_plays_the_strip_and_a_scroll_shows_its_badge() {
+        let (runner, _backend, _log) = runner("typing-badges", Mode::Auto);
+        let surface = Arc::new(RecordingSurface::default());
+        runner.set_surface(surface.clone());
+        runner.type_text("hi").unwrap();
+        runner.chord(&[0x11, 0x41]).unwrap();
+        runner.scroll(-3).unwrap();
+        assert_eq!(*surface.seen.lock().unwrap(), vec!["typing 1500", "typing 1500", "badge scroll None"]);
     }
 
     #[test]
@@ -891,7 +1007,14 @@ mod tests {
         runner.set_driving(false);
         assert_eq!(
             *surface.seen.lock().unwrap(),
-            vec!["driving true", "pending Left click at 7, 8", "pending none", "driving false"]
+            vec![
+                "driving true",
+                "pending Left click at 7, 8",
+                "pending none",
+                "pointer 7,8",
+                "badge click Some((7, 8))",
+                "driving false",
+            ]
         );
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-act-actions-surface"));
     }

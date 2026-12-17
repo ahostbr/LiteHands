@@ -67,6 +67,10 @@ pub struct AppSettings {
     /// The most frames the model server samples from one clip.
     #[serde(default = "default_video_max_frames")]
     pub video_max_frames: u32,
+    /// Settings > Theme: the driving border's colour and opacity (gold by
+    /// default); the user's own overlay images live beside this file.
+    #[serde(default)]
+    pub theme: crate::theme::ThemeSettings,
 }
 
 fn default_vision() -> String {
@@ -98,6 +102,7 @@ impl Default for AppSettings {
             control_port: lh_agent::control::DEFAULT_PORT,
             vision: default_vision(),
             video_max_frames: default_video_max_frames(),
+            theme: crate::theme::ThemeSettings::default(),
         }
     }
 }
@@ -661,6 +666,8 @@ pub struct Runtime {
     speaker_tx: Mutex<Option<Sender<Say>>>,
     /// Idea #4: the voice phrases that act without the model.
     lane: Mutex<lh_agent::lane::Lane>,
+    /// The overlay window, once open: theme changes go to it.
+    overlay: Mutex<Option<Arc<lh_act::overlay::OverlaySurface>>>,
 }
 
 impl Runtime {
@@ -727,6 +734,7 @@ impl Runtime {
             voice_tx: Mutex::new(None),
             speaker_tx: Mutex::new(None),
             lane: Mutex::new(lh_agent::lane::Lane::default()),
+            overlay: Mutex::new(None),
         }))
     }
 
@@ -983,10 +991,43 @@ impl Runtime {
     pub fn start_overlay(&self) -> Result<(), String> {
         let surface = lh_act::overlay::OverlaySurface::start(self.log.clone())?;
         self.runner.set_surface(surface.clone());
+        *self.overlay.lock().unwrap() = Some(surface.clone());
+        self.apply_theme();
         // A halt takes the indicator down at once, not when the halted task
         // has finished ending.
         self.safety.add_hook(Arc::new(move |_| surface.driving(false)));
         Ok(())
+    }
+
+    /// Where the user's theme images live.
+    pub fn theme_dir(&self) -> PathBuf {
+        crate::theme::theme_dir(&self.settings_path)
+    }
+
+    /// Send the current theme to the overlay (when it is open); a picture
+    /// that does not decode is logged and drawn as the default.
+    pub fn apply_theme(&self) {
+        let t = self.settings.lock().unwrap().theme.clone();
+        let (theme, errors) = crate::theme::overlay_theme(&t, &self.theme_dir());
+        if !errors.is_empty() {
+            let _ = self.log.emit(Stage::Task, "theme_image_error", json!({ "errors": errors }));
+        }
+        if let Some(o) = self.overlay.lock().unwrap().as_ref() {
+            o.set_theme(theme);
+        }
+    }
+
+    /// Settings > Theme: change the border colour or opacity, save, apply.
+    pub fn set_theme(&self, patch: &serde_json::Value) -> Result<crate::theme::ThemeSettings, String> {
+        let next = {
+            let mut s = self.settings.lock().unwrap();
+            s.theme = crate::theme::patched(&s.theme, patch)?;
+            s.save(&self.settings_path)?;
+            s.theme.clone()
+        };
+        self.apply_theme();
+        let _ = self.log.emit(Stage::Task, "theme_changed", serde_json::to_value(&next).unwrap_or_default());
+        Ok(next)
     }
 
     fn install_ptt_hook(&self) -> Result<(), String> {

@@ -27,7 +27,9 @@ use lh_log::Log;
 use serde_json::json;
 
 pub const DEFAULT_PORT: u16 = 7480;
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// 8 MiB: a theme image the user picks (POST /theme/image/<key>) rides in
+/// the body; JSON bodies are far smaller.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// (task_id, transcript) → Result<(), String>. Must return immediately;
@@ -86,7 +88,26 @@ pub struct Controls {
     pub pending: Option<PendingProvider>,
     /// The app's version (its own CARGO_PKG_VERSION), shown in the UI footer.
     pub version: Option<String>,
+    /// Routes the app serves beyond these (theme, about, open, update).
+    pub extra: Option<ExtraRoutes>,
 }
+
+/// An extra route's answer.
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(status: u16, v: &serde_json::Value) -> Self {
+        Self { status, content_type: "application/json", body: v.to_string().into_bytes() }
+    }
+}
+
+/// (method, path without its query, body) -> the answer, or `None` for a
+/// 404. Behind the same token as every route.
+pub type ExtraRoutes = Arc<dyn Fn(&str, &str, &[u8]) -> Option<Reply> + Send + Sync>;
 
 pub struct ControlApi {
     port: u16,
@@ -327,7 +348,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<(), S
             return respond(&mut stream, 501, &json!({ "error": "chunked requests are not accepted" }))
         }
         Parsed::TooLarge => {
-            return respond(&mut stream, 413, &json!({ "error": "body exceeds 1 MiB" }))
+            return respond(&mut stream, 413, &json!({ "error": "body exceeds 8 MiB" }))
         }
         Parsed::Request { method, path, body, authorized } => (method, path, body, authorized),
     };
@@ -369,7 +390,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<(), S
             route_frame(&mut stream, state, &p["/frame/".len()..])
         }
         ("GET", "/events") => route_events(&mut stream, state),
-        _ => respond(&mut stream, 404, &json!({ "error": "not found" })),
+        (m, p) => match state.controls.extra.as_ref().and_then(|extra| extra(m, p, &body)) {
+            Some(r) => respond_bytes(&mut stream, r.status, reason(r.status), r.content_type, &r.body),
+            None => respond(&mut stream, 404, &json!({ "error": "not found" })),
+        },
     };
     // Route-level errors still deserve an answer, not a dead socket.
     if let Err(e) = result {
@@ -442,17 +466,7 @@ fn route_events(stream: &mut TcpStream, state: &ServerState) -> Result<(), Strin
 
 fn respond(stream: &mut TcpStream, status: u16, body: &serde_json::Value) -> Result<(), String> {
     let body = body.to_string();
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        _ => "OK",
-    };
+    let reason = reason(status);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{CORS}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -462,6 +476,21 @@ fn respond(stream: &mut TcpStream, status: u16, body: &serde_json::Value) -> Res
         .and_then(|_| stream.write_all(body.as_bytes()))
         .and_then(|_| stream.flush())
         .map_err(|e| format!("respond: {e}"))
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        _ => "OK",
+    }
 }
 
 /// Shared CORS headers: loopback-only API, token is the auth (T5.5: the
@@ -884,6 +913,9 @@ mod tests {
             })),
             pending: Some(Arc::new(move || w2.lock().unwrap().clone())),
             version: Some("9.8.7".into()),
+            extra: Some(Arc::new(|m, p, body| {
+                (m == "POST" && p == "/echo").then(|| Reply { status: 200, content_type: "image/png", body: body.to_vec() })
+            })),
         };
         let mut api = ControlApi::start_full(
             log, safety.clone(), Arc::new(|_, _| Ok(())), None, None, None, 0, Some(dir.join("token")), controls,
@@ -895,6 +927,12 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["pending"]["id"], json!(4));
         assert_eq!(parsed["version"], json!("9.8.7"), "the app's version, for the footer");
+        let (status, body) = http(port, "POST /echo HTTP/1.1", Some(&token), "abc");
+        assert_eq!((status, body.as_str()), (200, "abc"), "an extra route answers with its own bytes");
+        let (status, _) = http(port, "POST /echo HTTP/1.1", None, "abc");
+        assert_eq!(status, 401, "extra routes sit behind the token too");
+        let (status, _) = http(port, "POST /nothing HTTP/1.1", Some(&token), "");
+        assert_eq!(status, 404, "an extra handler's None is a 404");
 
         let (status, _) = http(port, "POST /confirm HTTP/1.1", Some(&token), r#"{"yes":true,"id":5}"#);
         assert_eq!(status, 409, "an answer for another action");

@@ -17,6 +17,7 @@ import {
   postResume,
   postTask,
 } from "./api.js";
+import { openAbout, openSettings } from "./settings.js";
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -330,6 +331,11 @@ async function send(): Promise<void> {
   }
 }
 
+$<HTMLButtonElement>("settings-btn").addEventListener("click", openSettings);
+// ?open=settings | ?open=about: a host (LiteSuite) can open either directly.
+const openParam = new URLSearchParams(location.search).get("open");
+if (openParam === "settings") openSettings();
+else if (openParam === "about") void openAbout();
 listenAlways.addEventListener("click", () => void applyMode({ listen: "always" }));
 listenPtt.addEventListener("click", () => void applyMode({ listen: "ptt" }));
 actAuto.addEventListener("click", () => void applyMode({ act: "auto" }));

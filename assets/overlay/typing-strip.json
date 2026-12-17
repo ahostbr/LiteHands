@@ -1,0 +1,10 @@
+{
+  "file": "typing-strip.png",
+  "frameWidth": 128,
+  "frameHeight": 128,
+  "frameCount": 8,
+  "layout": "horizontal",
+  "loop": true,
+  "loopDurationMs": 1500,
+  "durationsMs": [190, 180, 190, 180, 190, 180, 190, 200]
+}

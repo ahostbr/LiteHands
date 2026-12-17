@@ -1,0 +1,12 @@
+{
+  "file": "drag-badge.png",
+  "frameWidth": 128,
+  "frameHeight": 128,
+  "frameCount": 1,
+  "layout": "horizontal",
+  "loop": false,
+  "loopDurationMs": 900,
+  "durationsMs": [
+    900
+  ]
+}

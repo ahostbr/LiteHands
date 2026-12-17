@@ -1979,6 +1979,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "lh-act"
 version = "0.1.0"
 dependencies = [
+ "image",
  "lh-log",
  "lh-perceive",
  "serde_json",
@@ -2103,10 +2104,12 @@ dependencies = [
  "lh-perceive",
  "lh-voice",
  "litetui-backends",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
  "toml 0.8.23",
  "uuid",
 ]

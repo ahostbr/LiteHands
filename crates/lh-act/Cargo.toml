@@ -10,6 +10,8 @@ description = "LiteHands actions + safety: input, overlay, tools, auto/confirm, 
 lh-log = { path = "../lh-log" }
 lh-perceive = { path = "../lh-perceive" }
 serde_json = { version = "1", features = ["preserve_order"] }
+# Decodes the overlay's gold sprites (assets/overlay, pccontrol's set).
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
