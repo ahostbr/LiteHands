@@ -157,9 +157,14 @@ fn settings_to_backend(s: &AppSettings) -> BackendSettings {
         model: s.model.clone(),
         api_key: None,
         vision: true,
-        // The loop sends screenshots, never video, and the served Qwen4 says
-        // `video off` until FFmpeg sits beside Basalt (D14).
-        video: false,
+        // Basalt reads video since FFmpeg sits beside it (video priority
+        // step 1), and the loop asks the server itself (GET /v1/models
+        // `basalt.video`) before sending a clip. Hard-coded false here kept
+        // every app task on pictures (found by the Mon1 live run,
+        // 2026-12-17: "video OFF: ... Caps.video is false" on every turn,
+        // while the probes, building their own backend, sent clips).
+        // Other servers: no video until one is known to read it.
+        video: parse_backend_kind(&s.backend).is_ok_and(|k| k == BackendKind::Basalt),
         hard_step_claude: s.hard_step_claude,
     }
 }
@@ -1310,7 +1315,10 @@ mod tests {
         assert!(model_choice(&s).unwrap_err().contains("needs a model name"), "never guess on a server that loads on demand");
 
         assert_eq!(escalation_settings().model, None);
-        assert!(!settings_to_backend(&AppSettings::default()).video);
+        // Basalt declares video (the server's own report then decides);
+        // any other server does not until it is known to read it.
+        assert!(settings_to_backend(&AppSettings::default()).video);
+        assert!(!settings_to_backend(&s).video, "openai_compatible");
 
         assert_eq!(cloud_endpoint(&AppSettings::default()), None, "local Basalt is not cloud");
         s.base_url = Some("http://192.168.1.20:1234/v1".into());
