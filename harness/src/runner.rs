@@ -90,6 +90,8 @@ pub struct TaskReport {
     /// The screen checks around the task's input actions (ideas #2, #3):
     /// verdict counts, refusals, and the check's own time.
     pub screen_checks: ScreenChecks,
+    /// What each model turn was sent and what it took.
+    pub turns: Vec<TurnReceipt>,
 }
 
 /// Counts of the app's `perceive/change_check` and refusal lines for a task.
@@ -103,6 +105,77 @@ pub struct ScreenChecks {
     pub skipped: usize,
     /// Median of each check's total time (capture before, action, looks after).
     pub check_ms_p50: Option<i64>,
+}
+
+/// One model turn as the receipt shows it (video priority step 4, Sentinel
+/// bf7f3250: "mode_video vs image, segment seconds/frames/bytes, encode ms").
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct TurnReceipt {
+    pub turn: i64,
+    /// "video" when a clip went with this turn's pictures, else "image".
+    pub mode: Option<String>,
+    /// "stream" (DXGI) or "screenshot" (BitBlt).
+    pub source: Option<String>,
+    /// Why video was off for the task, when it was asked for.
+    pub video_off: Option<String>,
+    /// The look's own time (pictures and their JPEGs).
+    pub look_ms: Option<i64>,
+    /// Sum over the turn's clips.
+    pub clip_seconds: f64,
+    pub clip_frames: i64,
+    pub clip_bytes: i64,
+    pub clip_encode_ms: i64,
+    pub clips: usize,
+    /// The model's side of the turn that read these pictures.
+    pub first_token_ms: Option<i64>,
+    pub model_ms: Option<i64>,
+    pub prompt_tokens: Option<i64>,
+}
+
+/// One receipt row per model turn: the pictures/clips the turn was sent
+/// (`perceive/turn_media` of turn N) and what the model then took
+/// (`model/turn_end` of the request that carried them: turn N).
+pub fn turn_receipts(entries: &[Entry]) -> Vec<TurnReceipt> {
+    let int = |d: &serde_json::Value, k: &str| d.get(k).and_then(|v| v.as_i64());
+    let mut rows: Vec<TurnReceipt> = Vec::new();
+    for e in entries {
+        let Some(turn) = int(&e.data, "turn") else { continue };
+        let row = match rows.iter_mut().find(|r| r.turn == turn) {
+            Some(r) => r,
+            None => {
+                rows.push(TurnReceipt { turn, ..TurnReceipt::default() });
+                rows.last_mut().unwrap()
+            }
+        };
+        match (e.stage, e.event.as_str()) {
+            (Stage::Perceive, "turn_media") => {
+                let s = |k: &str| e.data.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                row.mode = s("mode");
+                row.source = s("source");
+                row.video_off = s("video_off");
+                row.look_ms = int(&e.data, "look_ms");
+                for c in e.data.get("clips").and_then(|v| v.as_array()).into_iter().flatten() {
+                    if c.get("error").is_some() {
+                        continue;
+                    }
+                    row.clips += 1;
+                    row.clip_seconds += c.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    row.clip_frames += int(c, "frames").unwrap_or(0);
+                    row.clip_bytes += int(c, "bytes").unwrap_or(0);
+                    row.clip_encode_ms += int(c, "encode_ms").unwrap_or(0);
+                }
+            }
+            (Stage::Model, "turn_end") => {
+                row.first_token_ms = int(&e.data, "first_token_ms");
+                row.model_ms = int(&e.data, "model_ms");
+                row.prompt_tokens = int(&e.data, "prompt_tokens");
+            }
+            _ => {}
+        }
+    }
+    rows.retain(|r| r.mode.is_some() || r.model_ms.is_some());
+    rows.sort_by_key(|r| r.turn);
+    rows
 }
 
 /// Read the screen-check lines out of one task's log entries.
@@ -266,6 +339,7 @@ pub fn run_suite(opts: &Options) -> Result<RunOutcome, String> {
                 halt,
                 cleanup,
                 screen_checks: screen_checks(&obs.entries),
+            turns: turn_receipts(&obs.entries),
             });
         }
     }
@@ -798,6 +872,34 @@ mod tests {
         assert_eq!((s.near, s.elsewhere, s.none), (1, 1, 1));
         assert_eq!((s.stale_refused, s.repeat_refused, s.skipped), (1, 1, 1));
         assert_eq!(s.check_ms_p50, Some(160));
+    }
+
+    #[test]
+    fn turn_receipts_pair_each_turns_media_with_its_model_numbers() {
+        let line = |stage: Stage, event: &str, data: serde_json::Value| Entry {
+            ts: lh_log::format_ts(1_765_756_700_000),
+            run_id: "r".into(),
+            task_id: Some("t".into()),
+            stage,
+            event: event.into(),
+            data,
+        };
+        let entries = vec![
+            line(Stage::Perceive, "turn_media", serde_json::json!({ "turn": 0, "mode": "image", "source": "stream" })),
+            line(Stage::Model, "turn_end", serde_json::json!({ "turn": 0, "first_token_ms": 900, "model_ms": 1200, "prompt_tokens": 6400 })),
+            line(Stage::Perceive, "turn_media", serde_json::json!({ "turn": 1, "mode": "video", "source": "stream", "look_ms": 34,
+                "clips": [ { "monitor": 0, "seconds": 5.0, "frames": 15, "bytes": 1000, "encode_ms": 100 },
+                           { "monitor": 1, "seconds": 5.0, "frames": 15, "bytes": 200, "encode_ms": 80 },
+                           { "monitor": 2, "error": "no stream" } ] })),
+            line(Stage::Model, "turn_end", serde_json::json!({ "turn": 1, "first_token_ms": 2400, "model_ms": 2900, "prompt_tokens": 18400 })),
+            line(Stage::Act, "click", serde_json::json!({})),
+        ];
+        let rows = turn_receipts(&entries);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].mode.as_deref(), rows[0].prompt_tokens, rows[0].clips), (Some("image"), Some(6400), 0));
+        let r = &rows[1];
+        assert_eq!((r.mode.as_deref(), r.clips, r.clip_frames, r.clip_bytes, r.clip_encode_ms), (Some("video"), 2, 30, 1200, 180));
+        assert_eq!((r.clip_seconds, r.look_ms, r.first_token_ms), (10.0, Some(34), Some(2400)));
     }
 
     #[test]

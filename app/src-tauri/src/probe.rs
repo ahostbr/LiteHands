@@ -551,6 +551,9 @@ pub fn run_video_probe(root: &Path, seconds: u64, base_url: &str, log: &Arc<Log>
 pub struct Arm {
     pub name: &'static str,
     pub vision: lh_agent::motion::VisionSettings,
+    /// False for `nostream`: the path before the stream (an idle
+    /// screenshot as the first look, BitBlt after each round, no clips).
+    pub stream: bool,
 }
 
 /// The arms Sentinel 9c2a1250 asked for: screenshots, and video at three
@@ -561,13 +564,14 @@ pub fn ab_arms(names: &str) -> Result<Vec<Arm>, String> {
         .split(',')
         .map(|n| {
             let (name, mode, max_frames) = match n.trim() {
+                "nostream" => ("nostream", Vision::Screenshots, lh_agent::agent::DEFAULT_CLIP_FRAMES),
                 "shots" => ("shots", Vision::Screenshots, lh_agent::agent::DEFAULT_CLIP_FRAMES),
                 "video8" => ("video8", Vision::Video, 8),
                 "video16" => ("video16", Vision::Video, 16),
                 "video30" => ("video30", Vision::Video, 30),
-                other => return Err(format!("unknown arm {other:?} (shots, video8, video16, video30)")),
+                other => return Err(format!("unknown arm {other:?} (nostream, shots, video8, video16, video30)")),
             };
-            Ok(Arm { name, vision: VisionSettings { mode, max_frames } })
+            Ok(Arm { name, vision: VisionSettings { mode, max_frames }, stream: name != "nostream" })
         })
         .collect()
 }
@@ -642,7 +646,11 @@ fn ab_metrics(lines: &[Value]) -> Value {
                          "prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"], "tool_calls": d["tool_calls"] }))
         .collect();
     let media: Vec<Value> = of("turn_media").cloned().collect();
-    json!({ "task_end": end, "turns": turns, "media": media,
+    // The task's start to its first tool call: the no-input stand-in for
+    // speech end to first action.
+    let at = |ev: &str| lines.iter().find(|l| l["event"] == ev).and_then(|l| l["ts"].as_str()).and_then(|t| lh_log::ts_to_millis(t).ok());
+    let first_tool_ms = at("task_start").zip(at("tool_call")).map(|(s, t)| t - s);
+    json!({ "task_end": end, "turns": turns, "media": media, "first_tool_ms": first_tool_ms,
             "answer": of("turn_end").last().map(|d| d["text"].clone()).unwrap_or(Value::Null) })
 }
 
@@ -687,11 +695,16 @@ pub fn run_ab_probe(root: &Path, n: usize, arms: &[Arm], base_url: &str, log: &A
         let stream: crate::runtime::StreamSlot = Arc::new(std::sync::Mutex::new(None));
         let vision = Arc::new(std::sync::Mutex::new(arms[0].vision));
         let backend = build_backend(&BackendSettings { base_url: Some(base_url.to_string()), ..BackendSettings::default() })?;
-        let agent = AgentLoop::new(backend, None, false, runner, tools, safety.clone(), ab_log.clone(), ModelChoice::Served { base_url: base_url.to_string() })?
+        let served = ModelChoice::Served { base_url: base_url.to_string() };
+        let agent = AgentLoop::new(backend.clone(), None, false, runner.clone(), tools.clone(), safety.clone(), ab_log.clone(), served.clone())?
             .with_screens(Arc::new(crate::runtime::capture_shots))
             .with_probe(Arc::new(crate::runtime::DesktopProbe { stream: stream.clone() }))
             .with_motion(Arc::new(crate::runtime::DesktopMotion { stream: stream.clone(), log: ab_log.clone() }))
             .with_vision(vision.clone());
+        // The path before the stream: no motion, BitBlt screenshots.
+        let plain = AgentLoop::new(backend, None, false, runner, tools, safety.clone(), ab_log.clone(), served)?
+            .with_screens(Arc::new(crate::runtime::capture_shots))
+            .with_probe(Arc::new(crate::runtime::DesktopProbe { stream: stream.clone() }));
         let _ = log.emit(Stage::Task, "probe_start", json!({ "probe": "ab", "n": n, "arms": arms.iter().map(|a| a.name).collect::<Vec<_>>() }));
         let mut runs = Vec::new();
         for i in 0..n {
@@ -702,9 +715,12 @@ pub fn run_ab_probe(root: &Path, n: usize, arms: &[Arm], base_url: &str, log: &A
                     let arm = arms[(i + ti + k) % arms.len()];
                     *vision.lock().unwrap() = arm.vision;
                     let task_id = format!("ab-{task}-{}-{i}", arm.name);
-                    let input = TaskInput { task_id: task_id.clone(), transcript: spoken.to_string(), shots: vec![], system: None };
+                    // The idle screenshots are already there when speech ends
+                    // (the app refreshes them every 800 ms): taken before the clock.
+                    let shots = if arm.stream { vec![] } else { crate::runtime::capture_shots()? };
+                    let input = TaskInput { task_id: task_id.clone(), transcript: spoken.to_string(), shots, system: None };
                     let t0 = Instant::now();
-                    let outcome = agent.run_task(input);
+                    let outcome = if arm.stream { agent.run_task(input) } else { plain.run_task(input) };
                     let wall_ms = t0.elapsed().as_millis() as u64;
                     let text = std::fs::read_to_string(ab_log.path()).unwrap_or_default();
                     let lines: Vec<Value> = text
@@ -758,7 +774,7 @@ pub fn run_ab_probe(root: &Path, n: usize, arms: &[Arm], base_url: &str, log: &A
             "app_build": if exe.to_lowercase().contains("\\release\\") { "release" } else if exe.to_lowercase().contains("\\debug\\") { "debug" } else { "unknown" },
             "server": base_url,
             "n_per_arm_per_task": n,
-            "arms": arms.iter().map(|a| json!({ "name": a.name, "mode": a.vision.mode.as_str(), "max_frames": a.vision.max_frames })).collect::<Vec<_>>(),
+            "arms": arms.iter().map(|a| json!({ "name": a.name, "mode": a.vision.mode.as_str(), "max_frames": a.vision.max_frames, "stream": a.stream })).collect::<Vec<_>>(),
             "tasks": AB_TASKS.iter().map(|(t, s)| json!({ "id": t, "spoken": s })).collect::<Vec<_>>(),
             "summary": summary,
             "runs": runs,
@@ -808,6 +824,7 @@ pub fn ab_summary(runs: &[Value], arms: &[Arm]) -> Value {
                     "success": ok,
                     "success_rate": if rs.is_empty() { Value::Null } else { json!((ok as f64 / rs.len() as f64 * 1000.0).round() / 1000.0) },
                     "task_ms": pair(e2e),
+                    "first_tool_ms": pair(u(&|r: &Value| r["metrics"]["first_tool_ms"].as_u64())),
                     "media_turn_first_token_ms": pair(t1("first_token_ms")),
                     "media_turn_model_ms": pair(t1("model_ms")),
                     "media_turn_prompt_tokens": pair(t1("prompt_tokens")),
@@ -1010,6 +1027,8 @@ mod tests {
         let arms = ab_arms("shots,video16").unwrap();
         assert_eq!((arms[0].vision.mode, arms[1].vision.max_frames), (lh_agent::motion::Vision::Screenshots, 16));
         assert!(ab_arms("shots,gif").is_err());
+        let before = ab_arms("nostream,shots").unwrap();
+        assert_eq!((before[0].stream, before[1].stream), (false, true), "nostream is the path before the stream");
     }
 
     #[test]

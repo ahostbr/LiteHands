@@ -145,6 +145,24 @@ fn real_main() -> Result<i32, String> {
                 sc.near, sc.elsewhere, sc.none, sc.stale_refused, sc.repeat_refused, sc.skipped, sc.check_ms_p50
             );
         }
+        for t in &task.turns {
+            println!(
+                "  turn {}: {} via {} | clips={} {:.1}s {}f {}B enc={}ms | look={:?}ms | first_token={:?}ms model={:?}ms prompt={:?}tok{}",
+                t.turn,
+                t.mode.as_deref().unwrap_or("-"),
+                t.source.as_deref().unwrap_or("-"),
+                t.clips,
+                t.clip_seconds,
+                t.clip_frames,
+                t.clip_bytes,
+                t.clip_encode_ms,
+                t.look_ms,
+                t.first_token_ms,
+                t.model_ms,
+                t.prompt_tokens,
+                t.video_off.as_deref().map(|r| format!(" | video OFF: {r}")).unwrap_or_default(),
+            );
+        }
         if let Some(h) = &task.halt {
             println!(
                 "  break: ok={} sent={:?} halted={:?} latency_ms={:?} acts_after={:?}",

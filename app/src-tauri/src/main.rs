@@ -57,7 +57,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         probe_whole_monitor: false,
         probe_stream: false,
         probe_n: 10,
-        probe_arms: "shots,video8,video16,video30".into(),
+        probe_arms: "nostream,shots,video8,video16,video30".into(),
     };
     let mut it = argv.peekable();
     while let Some(a) = it.next() {
