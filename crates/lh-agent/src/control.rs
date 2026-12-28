@@ -1,5 +1,5 @@
 //! T5.4 local control API: LiteHands listens on 127.0.0.1 (default 7480)
-//! with a bearer token in `%LOCALAPPDATA%\LiteHands\token`.
+//! with a bearer token in `%APPDATA%\LiteHands\token`.
 //!
 //! Routes: `POST /task`, `POST /halt`, `POST /resume`, `POST /confirm`,
 //! `POST /mode`, `GET /state`, `GET /frame/<id>`, `GET /events` (SSE
@@ -55,6 +55,14 @@ pub struct ModeSnapshot {
     /// else asks first, in every mode.
     #[serde(default)]
     pub work_folder: Option<String>,
+    /// Whether the microphone is open NOW. Not the same as `listen`: a saved
+    /// "always" with no speech server, or a headless start, has it closed.
+    #[serde(default)]
+    pub microphone: bool,
+    /// Why speaking does not work, in plain words; None when it works or is
+    /// simply switched off.
+    #[serde(default)]
+    pub speech: Option<String>,
 }
 
 fn video() -> String {
@@ -132,7 +140,7 @@ pub struct ControlApi {
 impl ControlApi {
     /// Bind 127.0.0.1, load-or-create the token, spawn the accept thread.
     /// `port: 0` picks an ephemeral port (tests); `token_path: None` uses
-    /// `%LOCALAPPDATA%\LiteHands\token`.
+    /// `%APPDATA%\LiteHands\token`.
     pub fn start(
         log: Arc<Log>,
         safety: Arc<Safety>,
@@ -240,10 +248,7 @@ struct ServerState {
 }
 
 fn default_token_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("LiteHands-test"));
-    base.join("LiteHands").join("token")
+    lh_log::data_root().unwrap_or_else(|| std::env::temp_dir().join("LiteHands-test").join("LiteHands")).join("token")
 }
 
 /// Load the token or create one (32 hex chars, uuid v7 — local randomness
@@ -797,7 +802,7 @@ mod tests {
             act: "confirm".into(),
             backend: "basalt".into(),
             hard_step_claude: false,
-            vision: "video".into(), work_folder: None,
+            vision: "video".into(), work_folder: None, microphone: false, speech: None,
         };
         // The app's state, which the tray changes without the API knowing.
         let app = Arc::new(Mutex::new(start.clone()));
@@ -834,7 +839,7 @@ mod tests {
             act: "auto".into(),
             backend: "basalt".into(),
             hard_step_claude: false,
-            vision: "video".into(), work_folder: None,
+            vision: "video".into(), work_folder: None, microphone: false, speech: None,
         }));
         let modes2 = modes.clone();
         let setter: ModeSetter = Arc::new(move |body| {
@@ -867,7 +872,7 @@ mod tests {
                 act: "auto".into(),
                 backend: "basalt".into(),
                 hard_step_claude: false,
-                vision: "video".into(), work_folder: None,
+                vision: "video".into(), work_folder: None, microphone: false, speech: None,
             }),
             Some(setter),
             Some(Arc::new(FakeFrames)),

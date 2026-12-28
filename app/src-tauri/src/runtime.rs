@@ -46,7 +46,7 @@ const MIC_FRAME_SAMPLES: usize = 480;
 // Settings
 // ---------------------------------------------------------------------------
 
-/// Persisted app settings (`%LOCALAPPDATA%\LiteHands\settings.json`).
+/// Persisted app settings (`%APPDATA%\LiteHands\settings.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     /// basalt | openai_compatible | anthropic | claude_cli | cloud_openai
@@ -126,10 +126,7 @@ impl AppSettings {
     }
 
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("LiteHands-test"));
-        base.join("LiteHands").join("settings.json")
+        lh_log::data_root().unwrap_or_else(|| std::env::temp_dir().join("LiteHands-test").join("LiteHands")).join("settings.json")
     }
 
     /// Load, or a new user's settings when the file is missing/corrupt (a
@@ -177,7 +174,10 @@ fn settings_to_backend(s: &AppSettings) -> BackendSettings {
         kind: parse_backend_kind(&s.backend).unwrap_or(BackendKind::Basalt),
         base_url: s.base_url.clone(),
         model: s.model.clone(),
-        api_key: None,
+        // The key the user typed on the first-start page, from Windows'
+        // credential store. None: the backend looks for its environment
+        // variable, as before.
+        api_key: crate::secrets::key(&s.backend, s.base_url.as_deref()),
         vision: true,
         // Basalt reads video since FFmpeg sits beside it (video priority
         // step 1), and the loop asks the server itself (GET /v1/models
@@ -693,6 +693,21 @@ pub struct Runtime {
     /// The reply voice, once built: kept while the microphone is switched off
     /// and on again, so its thread and its halt hook exist only once.
     tts: Mutex<Option<Arc<dyn lh_voice::tts::TtsBackend>>>,
+    /// Why speaking does not work right now, for the window; None when it
+    /// works or is switched off.
+    speech_note: Mutex<Option<String>>,
+}
+
+/// What a user is told when nothing can turn their speech into text.
+pub const NO_SPEECH_SERVER: &str = "Speaking is off. To understand what you say LiteHands needs a speech-to-text server on this PC \
+(whisper.cpp, answering at 127.0.0.1:8080), and none answers. LiteHands does not bring one yet. \
+The microphone stays closed; typing works without it.";
+
+/// Whether the speech-to-text server answers (a connection only: nothing is sent).
+pub fn speech_server_answers() -> bool {
+    let addr = lh_voice::stt::DEFAULT_STT_BASE.trim_start_matches("http://");
+    addr.parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok())
 }
 
 impl Runtime {
@@ -766,6 +781,7 @@ impl Runtime {
             litetui,
             voice_allowed: AtomicBool::new(false),
             tts: Mutex::new(None),
+            speech_note: Mutex::new(None),
         }))
     }
 
@@ -832,6 +848,8 @@ impl Runtime {
             hard_step_claude: s.hard_step_claude,
             vision: s.vision.clone(),
             work_folder: s.work_folder.clone(),
+            microphone: self.microphone_open(),
+            speech: self.speech_note.lock().unwrap().clone(),
         }
     }
 
@@ -864,6 +882,11 @@ impl Runtime {
             }
             if let Some(v) = body.get("backend").and_then(Value::as_str) {
                 parse_backend_kind(v)?; // validate before committing
+                if c.backend != v {
+                    // The old backend's address is not the new one's: a cloud
+                    // key must not go to a server that was set before.
+                    c.base_url = None;
+                }
                 c.backend = v.to_string();
             }
             if let Some(v) = body.get("base_url") {
@@ -897,13 +920,18 @@ impl Runtime {
 
         // 2b. Listening switched on: open the microphone FIRST, so a PC
         //     without one says so and the mode stays as it was.
-        if old.listen != candidate.listen
+        //     Also when the mode did not change but the microphone is closed
+        //     (a saved "always" whose speech server was not running at the
+        //     start): the click is how the user tries again.
+        if body.get("listen").is_some()
             && candidate.listen != "off"
             && self.voice_allowed.load(Ordering::SeqCst)
             && !self.microphone_open()
         {
-            self.start_voice_as(self.clone(), &candidate.listen)?;
-            let _ = self.log.emit(Stage::Voice, "voice_started", json!({ "listen": candidate.listen }));
+            self.open_microphone(&candidate.listen)?;
+        }
+        if candidate.listen == "off" {
+            *self.speech_note.lock().unwrap() = None;
         }
 
         // 3. Commit settings + side effects.
@@ -949,6 +977,24 @@ impl Runtime {
         let _ = self
             .log
             .emit(Stage::Task, "mode_changed", serde_json::to_value(self.snapshot()).unwrap_or_default());
+        Ok(self.snapshot())
+    }
+
+    /// The first-start page's "Use this": make this backend, address and
+    /// model the one that sees the screen. The loop is always built anew,
+    /// because a key just kept changes it even when the names did not; a
+    /// build that fails leaves everything as it was.
+    pub fn use_backend(self: &Arc<Self>, kind: &str, base_url: Option<&str>, model: Option<&str>) -> Result<ModeSnapshot, String> {
+        parse_backend_kind(kind)?;
+        let mut candidate = self.settings.lock().unwrap().clone();
+        candidate.backend = kind.to_string();
+        candidate.base_url = base_url.map(str::to_string);
+        candidate.model = model.map(str::to_string);
+        let new_loop = build_loop(&candidate, &self.runner, &self.tools, &self.safety, &self.log, &self.busy, &self.stream, &self.vision)?;
+        *self.loop_cell.write().unwrap() = Arc::new(new_loop);
+        *self.settings.lock().unwrap() = candidate.clone();
+        candidate.save(&self.settings_path)?;
+        let _ = self.log.emit(Stage::Task, "mode_changed", serde_json::to_value(self.snapshot()).unwrap_or_default());
         Ok(self.snapshot())
     }
 
@@ -1233,7 +1279,27 @@ impl Runtime {
         Ok(next)
     }
 
-    fn install_ptt_hook(&self) -> Result<(), String> {
+    /// RUNTIME ONLY: open the microphone for mode `listen`, but only when
+    /// something can understand what it hears. Without a speech server the
+    /// microphone stays closed and the window is told why
+    /// ([`NO_SPEECH_SERVER`]); the same when Windows gives no microphone.
+    pub fn open_microphone(self: &Arc<Self>, listen: &str) -> Result<(), String> {
+        let result = if speech_server_answers() {
+            self.start_voice_as(self.clone(), listen).map_err(|e| format!("Speaking is off: the microphone could not be opened ({e}). Typing works without it."))
+        } else {
+            Err(NO_SPEECH_SERVER.to_string())
+        };
+        *self.speech_note.lock().unwrap() = result.as_ref().err().cloned();
+        let _ = match &result {
+            Ok(()) => self.log.emit(Stage::Voice, "voice_started", json!({ "listen": listen })),
+            Err(e) => self.log.emit(Stage::Voice, "voice_disabled", json!({ "error": e })),
+        };
+        result
+    }
+
+    /// The key hook for "Listen: PTT". `apply_mode` installs it when the mode
+    /// changes to PTT; the start installs it for a PTT that was saved.
+    pub fn install_ptt_hook(&self) -> Result<(), String> {
         if self.ptt_installed.load(Ordering::SeqCst) {
             return Ok(());
         }

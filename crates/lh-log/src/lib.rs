@@ -1,7 +1,7 @@
 //! # lh-log — the LiteHands event log
 //!
 //! One JSON line per event, appended to `<log dir>\<YYYY-MM-DD>.jsonl`.
-//! Default log dir: `%LOCALAPPDATA%\LiteHands\logs`, overridable with the
+//! Default log dir: `%APPDATA%\LiteHands\logs`, overridable with the
 //! `LITEHANDS_LOG_DIR` environment variable (the harness uses that to isolate
 //! test runs).
 //!
@@ -261,7 +261,7 @@ pub struct Log {
 
 impl Log {
     /// Open (creating if needed) the log for `run_id` in the default dir:
-    /// `$LITEHANDS_LOG_DIR` if set, else `%LOCALAPPDATA%\LiteHands\logs`.
+    /// `$LITEHANDS_LOG_DIR` if set, else `%APPDATA%\LiteHands\logs`.
     pub fn open(run_id: &str) -> io::Result<Self> {
         Self::open_at(run_id, &log_dir()?)
     }
@@ -395,27 +395,90 @@ fn open_date_file(dir: &Path, date: &str) -> io::Result<File> {
         .open(dir.join(format!("{date}.jsonl")))
 }
 
+/// Env var that moves everything LiteHands keeps for its user.
+pub const DATA_ROOT_ENV: &str = "LITEHANDS_DATA_ROOT";
+
+/// Where LiteHands keeps what belongs to its user: settings, the control
+/// API's token, the theme, the agent's memory, the logs.
+/// `$LITEHANDS_DATA_ROOT`, else `%APPDATA%\LiteHands`.
+///
+/// Never the folder the program is installed in. Up to 2.0.1 that was the
+/// same folder (`%LOCALAPPDATA%\LiteHands`, where the installer puts the
+/// program), so the program wrote into its own folder; see
+/// [`take_over_old_data`].
+pub fn data_root() -> Option<PathBuf> {
+    data_root_from(std::env::var_os(DATA_ROOT_ENV), std::env::var_os("APPDATA"))
+}
+
+fn data_root_from(override_dir: Option<std::ffi::OsString>, appdata: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    override_dir.filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| appdata.map(|a| PathBuf::from(a).join("LiteHands")))
+}
+
+/// Where 2.0.0 and 2.0.1 kept the user's files: beside the program.
+pub fn old_data_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("LiteHands"))
+}
+
+/// What is taken over from the old place: the settings, the token, the
+/// user's theme pictures and the agent's memory. Not the logs: they stay
+/// where they were written.
+pub const TAKEN_OVER: [&str; 4] = ["settings.json", "token", "theme", ".agents"];
+
+/// The first start after 2.0.1: copy the user's files from the old place
+/// (beside the program) into the data root. A file that is already in the
+/// data root is never written over, so this runs at every start and does
+/// its work once; nothing in the old place is changed or deleted, so an
+/// older version started again still finds its files. Returns what was
+/// copied, for the log.
+pub fn take_over_old_data(old: &Path, new: &Path) -> Vec<String> {
+    let mut copied = Vec::new();
+    if old == new || !old.is_dir() {
+        return copied;
+    }
+    for name in TAKEN_OVER {
+        copy_missing(&old.join(name), &new.join(name), name, &mut copied);
+    }
+    copied
+}
+
+fn copy_missing(from: &Path, to: &Path, shown: &str, copied: &mut Vec<String>) {
+    if from.is_dir() {
+        let Ok(entries) = std::fs::read_dir(from) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            copy_missing(&e.path(), &to.join(&name), &format!("{shown}/{}", name.to_string_lossy()), copied);
+        }
+    } else if from.is_file() && !to.exists() {
+        if let Some(parent) = to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::copy(from, to).is_ok() {
+            copied.push(shown.to_string());
+        }
+    }
+}
+
 /// The default log dir, created if missing: `$LITEHANDS_LOG_DIR`, else
-/// `%LOCALAPPDATA%\LiteHands\logs`.
+/// `logs` in the [`data_root`].
 pub fn log_dir() -> io::Result<PathBuf> {
-    log_dir_from(std::env::var_os(LOG_DIR_ENV), std::env::var_os("LOCALAPPDATA"))
+    log_dir_from(std::env::var_os(LOG_DIR_ENV), data_root())
 }
 
 /// Pure core of [`log_dir`], testable without touching process env: the
-/// override wins when set, else `%LOCALAPPDATA%\LiteHands\logs`.
-fn log_dir_from(override_dir: Option<std::ffi::OsString>, local_appdata: Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+/// override wins when set, else `<data root>\logs`.
+fn log_dir_from(override_dir: Option<std::ffi::OsString>, data_root: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(p) = override_dir {
         let p = PathBuf::from(p);
         std::fs::create_dir_all(&p)?;
         return Ok(p);
     }
-    let base = local_appdata.ok_or_else(|| {
+    let base = data_root.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "LOCALAPPDATA is not set; set LITEHANDS_LOG_DIR to override the log dir",
+            "APPDATA is not set; set LITEHANDS_DATA_ROOT or LITEHANDS_LOG_DIR",
         )
     })?;
-    let dir = PathBuf::from(base).join("LiteHands").join("logs");
+    let dir = base.join("logs");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -608,10 +671,57 @@ mod tests {
         assert!(nested.is_dir(), "override dir is created");
         // Fallback branch.
         let base = tmp_dir("logdir-base");
-        let got = log_dir_from(None, Some(base.clone().into_os_string())).unwrap();
-        assert_eq!(got, base.join("LiteHands").join("logs"));
+        let got = log_dir_from(None, Some(base.clone())).unwrap();
+        assert_eq!(got, base.join("logs"));
         // Neither set: an explicit error, not a panic or a CWD write.
         assert!(log_dir_from(None, None).is_err());
+    }
+
+    #[test]
+    fn the_data_root_is_in_appdata_unless_it_is_named() {
+        let appdata = std::ffi::OsString::from(r"C:\Users\x\AppData\Roaming");
+        assert_eq!(data_root_from(None, Some(appdata.clone())), Some(PathBuf::from(r"C:\Users\x\AppData\Roaming\LiteHands")));
+        assert_eq!(data_root_from(Some(r"D:\lh".into()), Some(appdata.clone())), Some(PathBuf::from(r"D:\lh")));
+        assert_eq!(data_root_from(Some("".into()), Some(appdata)), Some(PathBuf::from(r"C:\Users\x\AppData\Roaming\LiteHands")));
+        assert_eq!(data_root_from(None, None), None);
+    }
+
+    /// One install over another: what 2.0.0 kept beside the program is in the
+    /// new place after the first start, nothing the user has since changed
+    /// there is written over at the next start, and the old place is as it was.
+    #[test]
+    fn old_data_is_taken_over_once_and_nothing_is_written_over_or_removed() {
+        let old = tmp_dir("takeover-old");
+        let new = tmp_dir("takeover-new");
+        std::fs::write(old.join("settings.json"), r#"{"listen":"always"}"#).unwrap();
+        std::fs::write(old.join("token"), "old-token").unwrap();
+        std::fs::create_dir_all(old.join("theme")).unwrap();
+        std::fs::write(old.join("theme").join("ring.png"), b"png").unwrap();
+        std::fs::create_dir_all(old.join(".agents").join("LiteHands").join("memories")).unwrap();
+        std::fs::write(old.join(".agents").join("LiteHands").join("memories").join("a.md"), "remembered").unwrap();
+        std::fs::create_dir_all(old.join("logs")).unwrap();
+        std::fs::write(old.join("logs").join("2026-12-01.jsonl"), "{}").unwrap();
+        std::fs::write(old.join("LiteHands.exe"), b"the program").unwrap();
+
+        let mut copied = take_over_old_data(&old, &new);
+        copied.sort();
+        assert_eq!(copied, vec![".agents/LiteHands/memories/a.md", "settings.json", "theme/ring.png", "token"]);
+        assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), r#"{"listen":"always"}"#);
+        assert!(!new.join("logs").exists() && !new.join("LiteHands.exe").exists(), "logs and the program are not taken");
+
+        // The user changes a setting in the new version; an old file must not come back over it.
+        std::fs::write(new.join("settings.json"), r#"{"listen":"off"}"#).unwrap();
+        std::fs::write(old.join("settings.json"), r#"{"listen":"ptt"}"#).unwrap();
+        assert!(take_over_old_data(&old, &new).is_empty(), "the second start copies nothing");
+        assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), r#"{"listen":"off"}"#);
+
+        // The old place is as it was: an older version started again finds its files.
+        for kept in ["token", "theme/ring.png", ".agents/LiteHands/memories/a.md", "logs/2026-12-01.jsonl", "LiteHands.exe"] {
+            assert!(old.join(kept).is_file(), "still in the old place: {kept}");
+        }
+        // A new user has no old place.
+        assert!(take_over_old_data(&old.join("nothing-here"), &tmp_dir("takeover-new2")).is_empty());
+        assert!(take_over_old_data(&new, &new).is_empty());
     }
 
     // -- reader ---------------------------------------------------------------

@@ -239,6 +239,22 @@ pub fn command_risk(command: &str) -> Option<String> {
     None
 }
 
+/// Does this command hand the model the text of a file or of a page? Then
+/// its output is text from outside, like the result of `read_file`
+/// (`ActionRunner::note_text_read`). A help with the same limits as
+/// [`command_risk`]: it knows the common names.
+pub fn command_reads_text(command: &str) -> bool {
+    let flat: String = command.chars().filter(|c| !matches!(c, '`' | '^')).collect::<String>().to_lowercase();
+    let reads = [
+        "get-content", "gc", "cat", "type", "more", "select-string", "sls", "findstr", "find", "import-csv", "ipcsv", "get-clipboard",
+        "gcb", "convertfrom-json", "iwr", "invoke-webrequest", "irm", "invoke-restmethod", "curl", "wget",
+    ];
+    flat.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '"' | '\'' | ',' | '='))
+        .map(|t| t.rsplit(['\\', '/']).next().unwrap_or(t).trim_end_matches(".exe"))
+        .any(|n| reads.contains(&n))
+        || ["readalltext", "readalllines", "readtoend", "downloadstring"].iter().any(|p| flat.contains(p))
+}
+
 /// `> file` or `>> file` outside quotes. `2>&1`, `> $null` and `> nul` write no file.
 fn redirects_to_a_file(flat: &str) -> bool {
     let mut quote: Option<char> = None;
@@ -468,6 +484,24 @@ mod tests {
         assert_eq!(command_risk("del notes.txt").as_deref(), Some("it deletes files"));
         assert_eq!(command_risk("Set-Content a.txt b").as_deref(), Some("it writes or moves files"));
         assert_eq!(command_risk("python -c \"print(1)\"").as_deref(), Some("it runs code written into the command itself"));
+    }
+
+    #[test]
+    fn commands_that_hand_over_a_files_or_a_pages_text_are_known() {
+        for reads in [
+            "Get-Content notes.txt",
+            "gc .\\todo.md | Select-Object -First 5",
+            "type C:\\Users\\me\\Desktop\\readme.txt",
+            "Select-String -Path *.log -Pattern error",
+            "[IO.File]::ReadAllText('a.txt')",
+            "(iwr https://example.com).Content",
+            "Get-Clipboard",
+        ] {
+            assert!(command_reads_text(reads), "hands text over: {reads}");
+        }
+        for plain in ["Get-Date", "git status", "dir", "Get-ChildItem -Recurse", "npm run build", "Get-Process"] {
+            assert!(!command_reads_text(plain), "reads no file: {plain}");
+        }
     }
 
     #[test]

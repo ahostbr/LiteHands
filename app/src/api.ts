@@ -16,6 +16,10 @@ export interface Modes {
   vision: string;
   /** The folder named for LiteHands' own files; a file anywhere else asks first. */
   work_folder?: string | null;
+  /** Whether the microphone is open now (not the same as `listen`). */
+  microphone?: boolean;
+  /** Why speaking does not work, in plain words; absent when it works or is switched off. */
+  speech?: string | null;
 }
 
 /** An action waiting for a yes (Confirm mode). */

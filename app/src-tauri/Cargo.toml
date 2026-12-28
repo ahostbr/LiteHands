@@ -1,6 +1,6 @@
 [package]
 name = "litehands-app"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88"
@@ -34,6 +34,9 @@ litetui-backends = { workspace = true }
 # not from the page). Pinned to the versions litetui-backends already builds.
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "=1.54.2", features = ["rt"] }
+# The first-start page: keys go into Windows' credential store; "Try it" sends one drawn picture.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+base64 = "0.22"
 
 [lints]
 workspace = true

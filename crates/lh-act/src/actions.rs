@@ -203,6 +203,10 @@ pub struct ActionRunner {
     /// The folder the user has named for LiteHands' own reading and writing.
     /// A file anywhere else asks first, in every mode. None: every file asks.
     work_folder: RwLock<Option<std::path::PathBuf>>,
+    /// What this task has read that the user did not write (a file, a page):
+    /// the first such thing, by name. While it is set, a command, a program
+    /// start, a link and a file write ask for a yes in every mode.
+    text_read: RwLock<Option<String>>,
 }
 
 impl ActionRunner {
@@ -229,7 +233,27 @@ impl ActionRunner {
             risk_wait: Mutex::new(RISK_WAIT),
             human: RwLock::new(None),
             work_folder: RwLock::new(None),
+            text_read: RwLock::new(None),
         })
+    }
+
+    /// The task has taken in text its user did not write (`what` names it:
+    /// "the file C:\x.txt"). Text that is read is never an instruction, and
+    /// the model cannot be trusted to know that, so from here to the end of
+    /// the task the steps that reach beyond the screen ask first, see
+    /// [`ActionRunner::text_read_risk`].
+    pub fn note_text_read(&self, what: &str) {
+        let mut slot = self.text_read.write().unwrap();
+        if slot.is_none() {
+            *slot = Some(what.to_string());
+        }
+    }
+
+    /// Why a command, a program start, a link or a file write needs a yes
+    /// now: this task has read text from outside. `None` before that.
+    pub fn text_read_risk(&self) -> Option<String> {
+        let read = self.text_read.read().unwrap().clone()?;
+        Some(format!("LiteHands has read {read} in this task, and may be doing what that text says"))
     }
 
     /// Name (or un-name) the folder in which files are read and written
@@ -294,6 +318,8 @@ impl ActionRunner {
     /// word the user said themselves does not ask again.
     pub fn set_request(&self, request: &str) {
         *self.request.write().unwrap() = request.to_string();
+        // A new task (or its end): nothing has been read yet.
+        *self.text_read.write().unwrap() = None;
     }
 
     /// Replace the desktop focus_window talks to (tests pass a fake).

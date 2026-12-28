@@ -4,7 +4,7 @@
 //! its settings and make sure it has an about like liteimage".
 //!
 //! The default theme is pccontrol's gold set (lh-act `overlay::art`). The
-//! user's own images live in `%LOCALAPPDATA%\LiteHands\theme\<key>.png`, the
+//! user's own images live in `%APPDATA%\LiteHands\theme\<key>.png`, the
 //! border colour and opacity in settings.json. The UI reaches all of it
 //! through the control API's extra routes (`routes`).
 
@@ -300,7 +300,8 @@ pub fn routes(rt: std::sync::Arc<crate::runtime::Runtime>) -> lh_agent::control:
                 Ok(v) => ok(v),
                 Err(e) => Reply::json(502, &json!({ "ok": false, "error": e })),
             },
-            _ => return None,
+            // Not a theme route: the first-start page's routes are tried next.
+            _ => return crate::setup::route(&rt, method, path, body),
         };
         Some(reply)
     })

@@ -28,14 +28,8 @@
       <button id="vision-shots" class="toggle" type="button" title="Each turn: the latest picture only">Screenshots</button>
     </div>
     <div class="strip-group">
-      <span class="strip-label">Backend</span>
-      <select id="backend-select">
-        <option value="basalt">basalt</option>
-        <option value="openai_compatible">openai_compatible</option>
-        <option value="anthropic">anthropic</option>
-        <option value="claude_cli">claude_cli</option>
-        <option value="cloud_openai">cloud_openai</option>
-      </select>
+      <span class="strip-label">Model</span>
+      <button id="model-btn" class="toggle model" type="button" title="The model that sees your screen and decides what to do. Click to set one up or change it.">&#8230;</button>
       <label class="hard-step"><input type="checkbox" id="hard-step"> hard step &#8594; Claude</label>
     </div>
     <div class="strip-group right">
@@ -45,6 +39,13 @@
     </div>
   </header>
 
+  <div id="setup-banner" hidden>
+    <span id="setup-why"></span>
+    <button id="setup-open" class="link" type="button">Set it up</button>
+  </div>
+  <div id="speech-banner" hidden>
+    <span id="speech-why"></span>
+  </div>
   <div id="auto-banner" hidden>
     <span>Auto is on: LiteHands clicks, types and runs commands without asking you first. It still asks before commands that delete, write or download, and before opening files outside your folder. A command can still read files on this PC.</span>
     <button id="auto-ask" class="link" type="button">Switch to Confirm</button>

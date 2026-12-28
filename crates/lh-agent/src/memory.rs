@@ -17,7 +17,7 @@
 //! (`id`/`created`/`model`), then `msg` lines (`{"type":"msg","ts":...,
 //! "message":{role, content:[...]}}`), append-only, never rewritten.
 //!
-//! LiteHands writes to ITS OWN data root (default `%LOCALAPPDATA%\LiteHands`,
+//! LiteHands writes to ITS OWN data root (default `%APPDATA%\LiteHands`,
 //! override `LITEHANDS_DATA_ROOT`) — same format, same layout, so any
 //! LiteTUI-side search that indexes both roots finds LiteHands tasks.
 //! LiteHands never writes into LiteTUI's own store from this module.
@@ -72,16 +72,10 @@ impl AgentHome {
         Ok(Self { root: data_root.join(AGENTS_DIR).join(name) })
     }
 
-    /// Default LiteHands home: `%LOCALAPPDATA%\LiteHands` (override
+    /// Default LiteHands home: `%APPDATA%\LiteHands` (override
     /// `LITEHANDS_DATA_ROOT`), agent name "LiteHands".
     pub fn litehands_default() -> Result<Self, String> {
-        let root = std::env::var_os("LITEHANDS_DATA_ROOT")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|l| PathBuf::from(l).join("LiteHands"))
-            })
-            .ok_or_else(|| "no data root (set LITEHANDS_DATA_ROOT or LOCALAPPDATA)".to_string())?;
+        let root = lh_log::data_root().ok_or_else(|| "no data root (set LITEHANDS_DATA_ROOT or APPDATA)".to_string())?;
         Self::open(&root, "LiteHands")
     }
 

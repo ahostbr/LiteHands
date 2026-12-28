@@ -3,11 +3,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tauri::Manager;
 
 use litehands_app_lib::runtime::{AppSettings, Runtime, parse_script};
+use litehands_app_lib::window;
 
 use lh_act::safety::Safety;
 use lh_agent::control::{ControlApi, Controls, ModeSetter, TaskHandler};
@@ -20,8 +20,6 @@ struct Args {
     /// No window, no tray: control API + task loop only (smoke tests,
     /// headless operation).
     headless: bool,
-    /// Force the window even when a LiteSuite bridge is detected.
-    force_window: bool,
     /// Never open the microphone and never speak in this start, whatever the
     /// settings say (tests of the window; also `LITEHANDS_NO_VOICE=1`).
     no_voice: bool,
@@ -50,7 +48,6 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
     let mut args = Args {
         hosted: false,
         headless: false,
-        force_window: false,
         no_voice: std::env::var_os("LITEHANDS_NO_VOICE").is_some_and(|v| !v.is_empty() && v != "0"),
         port: None,
         token_file: None,
@@ -69,7 +66,8 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         match a.as_str() {
             "--hosted" => args.hosted = true,
             "--headless" => args.headless = true,
-            "--window" => args.force_window = true,
+            // Once needed to get a window while LiteSuite runs; now every start has one.
+            "--window" => {}
             "--no-voice" => args.no_voice = true,
             "--port" => {
                 if let Some(v) = it.next() {
@@ -232,21 +230,35 @@ fn run_probe(name: &str, args: &Args, log: &Arc<Log>) -> i32 {
     }
 }
 
-/// T5.5 detection: the LiteSuite bridge answers on 127.0.0.1:7423.
-fn litesuite_bridge_open() -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7423));
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
-}
-
 fn main() {
     // Before any window or monitor query, so every coordinate LiteHands
     // reads, draws and clicks is in physical pixels.
     let _ = lh_perceive::capture::set_dpi_awareness();
     let args = parse_args(std::env::args().skip(1));
 
+    // -- the user's files: out of the program's own folder ------------------
+    // Up to 2.0.1 settings, token, theme and memory lay beside the program.
+    // Before anything is read or written: copy them once into the data root.
+    // Nothing is written over and nothing in the old place is touched.
+    let taken_over = match (lh_log::old_data_root(), lh_log::data_root()) {
+        (Some(old), Some(new)) => lh_log::take_over_old_data(&old, &new),
+        _ => Vec::new(),
+    };
+
     // -- logging (harness contract env honored by lh-log) -----------------
     let run_id = std::env::var("LITEHANDS_RUN_ID").unwrap_or_else(|_| "app".to_string());
     let log = Arc::new(Log::open(&run_id).expect("lh-log open"));
+    if !taken_over.is_empty() {
+        let _ = log.emit(
+            lh_log::Stage::Task,
+            "data_taken_over",
+            serde_json::json!({
+                "from": lh_log::old_data_root().map(|p| p.display().to_string()),
+                "to": lh_log::data_root().map(|p| p.display().to_string()),
+                "files": taken_over,
+            }),
+        );
+    }
     if let Some(probe) = args.probe.as_deref() {
         std::process::exit(run_probe(probe, &args, &log));
     }
@@ -259,6 +271,15 @@ fn main() {
         .unwrap_or_else(AppSettings::path);
     let settings = AppSettings::load(&settings_path);
     let default_port = settings.control_port;
+    // Started a second time (the window was closed to the tray, or is behind
+    // another one): the running LiteHands opens its window, this start ends.
+    let token = args.token_file.clone().or_else(|| lh_log::data_root().map(|d| d.join("token")));
+    let instance = token.filter(|_| !args.headless).map(|t| window::Instance::claim(&t));
+    if let Some(running) = instance.as_ref().filter(|i| !i.first && !args.hosted) {
+        running.show_first();
+        let _ = log.emit(lh_log::Stage::Task, "already_running", serde_json::json!({}));
+        return;
+    }
     let rt = Runtime::new(log.clone(), safety.clone(), settings, settings_path)
         .expect("runtime builds");
 
@@ -287,7 +308,14 @@ fn main() {
     let rt_mode = rt.clone();
     let mode_setter: ModeSetter = Arc::new(move |body| rt_mode.apply_mode(body));
     let frames = rt.frames.clone();
-    let port = args.port.unwrap_or(default_port);
+    // A port the user or a script named is taken as it is. Otherwise a port
+    // held by another program is no reason not to start: the window is told
+    // the real one.
+    let port = match args.port {
+        Some(p) => p,
+        None if args.headless => default_port,
+        None => window::port_to_use(default_port),
+    };
     let (rt_confirm, rt_resume, rt_pending) = (rt.clone(), rt.clone(), rt.clone());
     let controls = Controls {
         confirm: Some(Arc::new(move |id, yes| {
@@ -323,7 +351,10 @@ fn main() {
     );
 
     // -- mode: window vs hosted vs headless ----------------------------------
-    let hosted = args.hosted || (!args.force_window && litesuite_bridge_open());
+    // Hosted only when asked to be. It was also assumed whenever LiteSuite
+    // answered on 7423; LiteSuite shows no LiteHands, so whoever had both got
+    // no window at all.
+    let hosted = args.hosted;
     let headless = args.headless;
     let token_for_ui = if headless {
         String::new()
@@ -340,24 +371,21 @@ fn main() {
             // switch listening on.
             let _ = log.emit(lh_log::Stage::Voice, "voice_off", serde_json::json!({ "listen": "off" }));
         } else {
-            match rt.start_voice(rt.clone()) {
-                Ok(()) => {
-                    let _ = log.emit(lh_log::Stage::Voice, "voice_started", serde_json::json!({}));
-                }
-                Err(e) => {
-                    // No mic / no TTS: the app still runs typed + API turns.
-                    let _ = log.emit(
-                        lh_log::Stage::Voice,
-                        "voice_disabled",
-                        serde_json::json!({ "error": e }),
-                    );
-                }
-            }
+            // No speech server or no microphone: the microphone stays closed,
+            // the window says why, and typed and API turns still run. (It logs
+            // voice_started or voice_disabled itself.)
+            let _ = rt.open_microphone(&rt.snapshot().listen);
         }
         if rt.snapshot().listen == "ptt" {
-            // Install-on-start for a persisted PTT mode; failure degrades
-            // to "PTT never fires", logged, not fatal.
-            let _ = rt.apply_mode(serde_json::json!({ "listen": "ptt" }));
+            // A saved "Listen: PTT" needs its key at the start. (This went
+            // through apply_mode, which installs the key only when the mode
+            // CHANGES: a saved PTT had no key until the user switched to
+            // Always and back.) A failure is logged, not fatal.
+            let event = match rt.install_ptt_hook() {
+                Ok(()) => ("ptt_key_ready", serde_json::json!({ "key": "Right-Ctrl" })),
+                Err(e) => ("ptt_key_failed", serde_json::json!({ "error": e })),
+            };
+            let _ = log.emit(lh_log::Stage::Voice, event.0, event.1);
         }
     }
     // Every mode: headless API tasks need screens too.
@@ -366,7 +394,9 @@ fn main() {
     // -- Tauri ----------------------------------------------------------------
     // The window is told where its app listens; without this it asked 7480
     // whatever `--port` or `control_port` said.
-    let ui_port = api.port();
+    // The token rides in the URL FRAGMENT: fragments never reach the asset
+    // server, and the same bundle stays framework-free for LiteSuite hosting.
+    let url = format!("index.html?api=http://127.0.0.1:{}#t={token_for_ui}", api.port());
     tauri::Builder::default()
         .manage(rt.clone())
         .setup(move |app| {
@@ -374,39 +404,59 @@ fn main() {
                 return Ok(());
             }
             if !hosted {
-                let win = tauri::WebviewWindowBuilder::new(
-                    app,
-                    "main",
-                    // The token rides in the URL FRAGMENT: fragments never
-                    // reach the asset server, and the same bundle stays
-                    // framework-free for LiteSuite hosting.
-                    tauri::WebviewUrl::App(format!("index.html?api=http://127.0.0.1:{ui_port}#t={token_for_ui}").into()),
-                )
-                .title("LiteHands")
-                .inner_size(1000.0, 700.0)
-                .build()?;
-                // Closing the window hides it; the tray (and the API) live on.
-                let win2 = win.clone();
-                win.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = win2.hide();
-                    }
-                });
+                build_window(app.handle(), &url)?;
             }
-            build_tray(app)?;
+            build_tray(app, &url)?;
+            if let Some(first) = instance.as_ref().filter(|i| i.first) {
+                let app = app.handle().clone();
+                first.on_show(move || open_window(&app, &url));
+            }
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 
+fn build_window(app: &tauri::AppHandle, url: &str) -> tauri::Result<()> {
+    let win = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App(url.into()))
+        .title("LiteHands")
+        .inner_size(1000.0, 700.0)
+        .build()?;
+    // Closing the window hides it; the tray (and the API) live on.
+    let win2 = win.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win2.hide();
+        }
+    });
+    Ok(())
+}
+
+/// The window back in front, wherever it is: hidden, minimised, or (hosted)
+/// not there yet.
+fn open_window(app: &tauri::AppHandle, url: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return;
+    }
+    // Building a window inside an event handler locks up on Windows.
+    let (app, url) = (app.clone(), url.to_string());
+    std::thread::spawn(move || {
+        let _ = build_window(&app, &url);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Tray (T5.3: the same toggles as the mode strip)
 // ---------------------------------------------------------------------------
 
-fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+fn build_tray(app: &tauri::App, url: &str) -> tauri::Result<()> {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
     let menu = build_tray_menu(app)?;
+    let (from_menu, from_icon) = (url.to_string(), url.to_string());
     let mut builder = tauri::tray::TrayIconBuilder::with_id("litehands").tooltip("LiteHands");
     // The window icon doubles as the tray icon (bundled via tauri.conf icons).
     if let Some(icon) = app.default_window_icon() {
@@ -414,9 +464,17 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     }
     let tray = builder
         .menu(&menu)
-        .on_menu_event(|app, event| {
+        // A left click opens the window, a right click the menu.
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(move |tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                open_window(tray.app_handle(), &from_icon);
+            }
+        })
+        .on_menu_event(move |app, event| {
             let rt = app.state::<Arc<Runtime>>();
             match event.id.as_ref() {
+                "open" => open_window(app, &from_menu),
                 "listen_off" => {
                     let _ = rt.apply_mode(serde_json::json!({ "listen": "off" }));
                 }
@@ -465,6 +523,7 @@ fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
     let snap = rt.snapshot();
 
     let menu = Menu::new(app)?;
+    let open = MenuItemBuilder::with_id("open", "Open LiteHands").build(app)?;
     let listen_off =
         CheckMenuItemBuilder::with_id("listen_off", "Listen: Off (microphone closed)").build(app)?;
     listen_off.set_checked(snap.listen == "off")?;
@@ -481,6 +540,7 @@ fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
     let resume = MenuItemBuilder::with_id("resume", "Resume").enabled(rt.safety.is_halted()).build(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
 
+    menu.append(&open)?;
     menu.append(&listen_off)?;
     menu.append(&listen_always)?;
     menu.append(&listen_ptt)?;

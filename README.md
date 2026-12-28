@@ -55,7 +55,7 @@ the window's footer all read it from there.
 ## Layout
 
 - `crates/lh-log`: the event log, one JSON line per event in
-  `%LOCALAPPDATA%\LiteHands\logs\<date>.jsonl` (or `$LITEHANDS_LOG_DIR`).
+  `%APPDATA%\LiteHands\logs\<date>.jsonl` (or `$LITEHANDS_LOG_DIR`).
 - `crates/lh-perceive`: monitor list in virtual-desktop pixels, GDI capture,
   screenshots downscaled to long side 1280, the image↔desktop point mapping.
 - `crates/lh-act`: input (SendInput over the whole virtual desktop), the
@@ -84,7 +84,7 @@ target\release\litehands-app.exe --hosted     # tray only; LiteSuite hosts the U
 target\release\litehands-app.exe --headless   # control API only
 ```
 
-Settings live in `%LOCALAPPDATA%\LiteHands\settings.json`. With the default
+Settings live in `%APPDATA%\LiteHands\settings.json`. With the default
 backend (`basalt`) and no `model` set, LiteHands asks Basalt which model it
 has loaded (`GET /v1/models`) at the start of each task. Every other backend
 needs a `model`: LM Studio-style servers list models they have not loaded,
@@ -114,7 +114,8 @@ kept for the next action.
 
 ## Control API
 
-`127.0.0.1:7480`, bearer token in `%LOCALAPPDATA%\LiteHands\token`.
+`127.0.0.1:7480`, bearer token in `%APPDATA%\LiteHands\token`. If another program
+holds that port, the windowed app takes a free one (the `control_api` log line names it).
 
 | Route | |
 |---|---|

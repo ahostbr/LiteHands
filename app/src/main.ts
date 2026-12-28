@@ -18,6 +18,7 @@ import {
   postTask,
 } from "./api.js";
 import { openAbout, openSettings } from "./settings.js";
+import { Setup, getSetup, hasChoice, modelLabel, openSetup } from "./setup.js";
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -32,11 +33,15 @@ const input = $<HTMLTextAreaElement>("input");
 const sendBtn = $<HTMLButtonElement>("send-btn");
 const haltBtn = $<HTMLButtonElement>("halt-btn");
 const statusDot = $<HTMLElement>("status-dot");
-const backendSelect = $<HTMLSelectElement>("backend-select");
+const modelBtn = $<HTMLButtonElement>("model-btn");
+const setupBanner = $<HTMLElement>("setup-banner");
+const setupWhy = $<HTMLElement>("setup-why");
 const hardStep = $<HTMLInputElement>("hard-step");
 const listenOff = $<HTMLButtonElement>("listen-off");
 const micState = $<HTMLElement>("mic-state");
 const autoBanner = $<HTMLElement>("auto-banner");
+const speechBanner = $<HTMLElement>("speech-banner");
+const speechWhy = $<HTMLElement>("speech-why");
 const listenAlways = $<HTMLButtonElement>("listen-always");
 const listenPtt = $<HTMLButtonElement>("listen-ptt");
 const actAuto = $<HTMLButtonElement>("act-auto");
@@ -54,6 +59,10 @@ let monitors: number[] = [];
 let connected = false;
 let halted = false;
 let pending: Pending | null = null;
+// Until the app has said so: a first question that fails is asked again.
+let modelReady = false;
+// Typed in this window and not echoed back yet: the app calls every turn from its API "api".
+const typedHere: string[] = [];
 let eventsHandle: { close: () => void } | null = null;
 // Bumped per stream: a closed stream's late onDown must not reconnect.
 let eventsGen = 0;
@@ -89,14 +98,51 @@ function actionLine(text: string, cls = ""): void {
   while (actionLog.childElementCount > 400) actionLog.removeChild(actionLog.firstChild!);
 }
 
+/** The model in use on the strip; while none can answer, a banner that says why. */
+function renderSetup(s: Setup): void {
+  modelReady = s.ready;
+  modelBtn.textContent = modelLabel(s);
+  modelBtn.classList.toggle("warn", !s.ready);
+  setupBanner.hidden = s.ready;
+  setupWhy.textContent = s.ready ? "" : `LiteHands cannot work yet. ${s.why_not}`;
+}
+
+/**
+ * At the start: say which model is in use. A new user gets the first-start page. Who has picked a
+ * model before gets the banner with the reason: their server may only be starting.
+ */
+async function checkSetup(): Promise<void> {
+  try {
+    const s = await getSetup();
+    renderSetup(s);
+    if (!s.ready && !hasChoice(s)) void openSetup(renderSetup, true);
+  } catch (e) {
+    modelBtn.textContent = "Model";
+    actionLine(`setup: ${String(e)}`, "err");
+  }
+}
+
+/** While the model is not ready: ask again when the user comes back to the window or a task has ended. */
+async function recheckSetup(): Promise<void> {
+  if (modelReady) return;
+  try {
+    renderSetup(await getSetup());
+  } catch {
+    // The status dot says that the app does not answer.
+  }
+}
+
 function renderModes(): void {
   if (!modes) return;
   listenOff.classList.toggle("on", modes.listen === "off");
   // Always in sight: whether the microphone is open.
-  const micOn = modes.listen !== "off";
+  // The microphone itself, not the saved mode: with no speech server it stays closed.
+  const micOn = modes.microphone === true;
   micState.classList.toggle("on", micOn);
   micState.classList.toggle("off", !micOn);
   micState.textContent = micOn ? "Microphone ON" : "Microphone off";
+  speechBanner.hidden = !modes.speech;
+  speechWhy.textContent = modes.speech ?? "";
   autoBanner.hidden = modes.act !== "auto";
   listenAlways.classList.toggle("on", modes.listen === "always");
   listenPtt.classList.toggle("on", modes.listen === "ptt");
@@ -105,7 +151,6 @@ function renderModes(): void {
   visionAuto.classList.toggle("on", modes.vision === "auto");
   visionVideo.classList.toggle("on", modes.vision === "video");
   visionShots.classList.toggle("on", modes.vision === "screenshots");
-  if (backendSelect.value !== modes.backend) backendSelect.value = modes.backend;
   hardStep.checked = modes.hard_step_claude;
 }
 
@@ -135,7 +180,9 @@ function onEntry(e: LogEntry): void {
     case "user_turn": {
       const src = String(e.data["source"] ?? "");
       const text = String(e.data["transcript"] ?? "");
-      bubble("user", text, src === "voice" ? "spoken" : src === "typed" ? "typed" : "api");
+      const mine = typedHere.indexOf(text);
+      if (mine >= 0) typedHere.splice(mine, 1);
+      bubble("user", text, src === "voice" ? "spoken" : src === "typed" || mine >= 0 ? "typed" : "api");
       break;
     }
     case "turn_end": {
@@ -148,6 +195,7 @@ function onEntry(e: LogEntry): void {
       const outcome = String(e.data["outcome"] ?? "");
       const reason = e.data["reason"] ? ` (${String(e.data["reason"])})` : "";
       if (outcome) actionLine(`task ${e.task_id ?? ""} ${outcome}${reason}`, outcome === "pass" ? "dim" : "err");
+      void recheckSetup();
       break;
     }
     case "confirm_wait":
@@ -306,7 +354,10 @@ async function applyMode(body: Record<string, unknown>): Promise<void> {
       modes = r.modes;
       renderModes();
     } else if (r.error) {
+      // In the chat too: the log on the right is easy to miss.
+      bubble("system", r.error);
       actionLine(`mode refused: ${r.error}`, "err");
+      void refreshState();
     }
   } catch (e) {
     actionLine(`mode failed: ${String(e)}`, "err");
@@ -318,6 +369,11 @@ async function applyMode(body: Record<string, unknown>): Promise<void> {
  * task used to queue it behind the very thing it should stop), "resume"
  * ends a halt, and "yes"/"no" answer the action waiting in Confirm mode.
  */
+function notTyped(text: string): void {
+  const i = typedHere.lastIndexOf(text);
+  if (i >= 0) typedHere.splice(i, 1);
+}
+
 async function send(): Promise<void> {
   const text = input.value.trim();
   if (!text) {
@@ -335,10 +391,15 @@ async function send(): Promise<void> {
   if (pending && (word === "yes" || word === "y")) return answerPending(true);
   if (pending && (word === "no" || word === "n")) return answerPending(false);
   try {
+    typedHere.push(text);
     const r = await postTask(text);
-    if (!r.ok) actionLine(`task refused: ${r.error ?? ""}`, "err");
+    if (!r.ok) {
+      notTyped(text);
+      actionLine(`task refused: ${r.error ?? ""}`, "err");
+    }
     // The user bubble arrives via the SSE user_turn line — one render path.
   } catch (e) {
+    notTyped(text);
     actionLine(`send failed: ${String(e)}`, "err");
   }
 }
@@ -357,7 +418,8 @@ actConfirm.addEventListener("click", () => void applyMode({ act: "confirm" }));
 visionAuto.addEventListener("click", () => void applyMode({ vision: "auto" }));
 visionVideo.addEventListener("click", () => void applyMode({ vision: "video" }));
 visionShots.addEventListener("click", () => void applyMode({ vision: "screenshots" }));
-backendSelect.addEventListener("change", () => void applyMode({ backend: backendSelect.value }));
+modelBtn.addEventListener("click", () => void openSetup(renderSetup));
+$<HTMLButtonElement>("setup-open").addEventListener("click", () => void openSetup(renderSetup));
 hardStep.addEventListener("change", () => void applyMode({ hard_step_claude: hardStep.checked }));
 async function haltNow(): Promise<void> {
   try {
@@ -387,6 +449,8 @@ bubble(
 void (async () => {
   await refreshState();
   connectEvents();
+  void checkSetup();
+  window.addEventListener("focus", () => void recheckSetup());
   // Poll state (cheap) to notice restarts; frames at the capture cadence.
   window.setInterval(() => void refreshState(), 5000);
   window.setInterval(() => {
