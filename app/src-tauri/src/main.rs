@@ -22,6 +22,9 @@ struct Args {
     headless: bool,
     /// Force the window even when a LiteSuite bridge is detected.
     force_window: bool,
+    /// Never open the microphone and never speak in this start, whatever the
+    /// settings say (tests of the window; also `LITEHANDS_NO_VOICE=1`).
+    no_voice: bool,
     port: Option<u16>,
     token_file: Option<PathBuf>,
     settings_file: Option<PathBuf>,
@@ -48,6 +51,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
         hosted: false,
         headless: false,
         force_window: false,
+        no_voice: std::env::var_os("LITEHANDS_NO_VOICE").is_some_and(|v| !v.is_empty() && v != "0"),
         port: None,
         token_file: None,
         settings_file: None,
@@ -66,6 +70,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Args {
             "--hosted" => args.hosted = true,
             "--headless" => args.headless = true,
             "--window" => args.force_window = true,
+            "--no-voice" => args.no_voice = true,
             "--port" => {
                 if let Some(v) = it.next() {
                     args.port = v.parse().ok();
@@ -179,6 +184,11 @@ fn run_script(rt: &Arc<Runtime>, log: &Arc<Log>, path: &Path) -> i32 {
     }
     // Suite tasks name paths like harness/fixtures/form.html.
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    // A harness task reads and writes in the folder it is run from; that is
+    // the named folder of a script run. Anything outside still asks.
+    if let Ok(dir) = std::env::current_dir() {
+        rt.runner.set_work_folder(Some(dir));
+    }
     let transcript = format!("{}\n\n(Relative paths are relative to {cwd}.)", script.spoken);
     match rt.run_now(&script.id, &transcript, "script") {
         Ok(lh_agent::agent::TaskOutcome::Completed { .. }) => 0,
@@ -287,6 +297,12 @@ fn main() {
         pending: Some(Arc::new(move || rt_pending.runner.pending().map(|p| p.to_json()))),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
         extra: Some(litehands_app_lib::theme::routes(rt.clone())),
+        // The window asks /state every five seconds: it must hear what the
+        // tray changed, not what the API last set.
+        modes: Some({
+            let rt = rt.clone();
+            Arc::new(move || rt.snapshot())
+        }),
     };
     let api = ControlApi::start_full(
         log.clone(),
@@ -316,18 +332,26 @@ fn main() {
     };
 
     // -- runtime-only threads (never in headless: no mic, no screen) --------
-    if !headless {
-        match rt.start_voice(rt.clone()) {
-            Ok(()) => {
-                let _ = log.emit(lh_log::Stage::Voice, "voice_started", serde_json::json!({}));
-            }
-            Err(e) => {
-                // No mic / no TTS: the app still runs typed + API turns.
-                let _ = log.emit(
-                    lh_log::Stage::Voice,
-                    "voice_disabled",
-                    serde_json::json!({ "error": e }),
-                );
+    if !headless && !args.no_voice {
+        // From here on a switch to "listen" may open the microphone.
+        rt.allow_voice();
+        if rt.snapshot().listen == "off" {
+            // A new user's start: the microphone is not opened until they
+            // switch listening on.
+            let _ = log.emit(lh_log::Stage::Voice, "voice_off", serde_json::json!({ "listen": "off" }));
+        } else {
+            match rt.start_voice(rt.clone()) {
+                Ok(()) => {
+                    let _ = log.emit(lh_log::Stage::Voice, "voice_started", serde_json::json!({}));
+                }
+                Err(e) => {
+                    // No mic / no TTS: the app still runs typed + API turns.
+                    let _ = log.emit(
+                        lh_log::Stage::Voice,
+                        "voice_disabled",
+                        serde_json::json!({ "error": e }),
+                    );
+                }
             }
         }
         if rt.snapshot().listen == "ptt" {
@@ -340,6 +364,9 @@ fn main() {
     rt.start_capture_loop();
 
     // -- Tauri ----------------------------------------------------------------
+    // The window is told where its app listens; without this it asked 7480
+    // whatever `--port` or `control_port` said.
+    let ui_port = api.port();
     tauri::Builder::default()
         .manage(rt.clone())
         .setup(move |app| {
@@ -353,7 +380,7 @@ fn main() {
                     // The token rides in the URL FRAGMENT: fragments never
                     // reach the asset server, and the same bundle stays
                     // framework-free for LiteSuite hosting.
-                    tauri::WebviewUrl::App(format!("index.html#t={token_for_ui}").into()),
+                    tauri::WebviewUrl::App(format!("index.html?api=http://127.0.0.1:{ui_port}#t={token_for_ui}").into()),
                 )
                 .title("LiteHands")
                 .inner_size(1000.0, 700.0)
@@ -390,6 +417,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let rt = app.state::<Arc<Runtime>>();
             match event.id.as_ref() {
+                "listen_off" => {
+                    let _ = rt.apply_mode(serde_json::json!({ "listen": "off" }));
+                }
                 "listen_always" => {
                     let _ = rt.apply_mode(serde_json::json!({ "listen": "always" }));
                 }
@@ -435,6 +465,9 @@ fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
     let snap = rt.snapshot();
 
     let menu = Menu::new(app)?;
+    let listen_off =
+        CheckMenuItemBuilder::with_id("listen_off", "Listen: Off (microphone closed)").build(app)?;
+    listen_off.set_checked(snap.listen == "off")?;
     let listen_always =
         CheckMenuItemBuilder::with_id("listen_always", "Listen: Always").build(app)?;
     let listen_ptt = CheckMenuItemBuilder::with_id("listen_ptt", "Listen: PTT").build(app)?;
@@ -448,6 +481,7 @@ fn build_tray_menu<R: tauri::Runtime, M: tauri::Manager<R>>(
     let resume = MenuItemBuilder::with_id("resume", "Resume").enabled(rt.safety.is_halted()).build(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
 
+    menu.append(&listen_off)?;
     menu.append(&listen_always)?;
     menu.append(&listen_ptt)?;
     menu.append(&act_auto)?;

@@ -12,12 +12,15 @@ import {
   Theme,
   ThemeImage,
   LiteTuiStatus,
+  Modes,
   checkUpdate,
   getAbout,
   getLiteTui,
+  getState,
   getTheme,
   openTarget,
   postLiteTui,
+  postMode,
   postTheme,
   resetTheme,
   resetThemeImage,
@@ -85,14 +88,16 @@ async function imageUrl(key: string): Promise<string> {
 
 export function openSettings(): void {
   const content = el("div", { class: "settings-content" });
-  const liteTuiNav = el("button", { class: "settings-nav-item on", type: "button" }, "LiteTUI");
+  const safetyNav = el("button", { class: "settings-nav-item on", type: "button" }, "Safety");
+  const liteTuiNav = el("button", { class: "settings-nav-item", type: "button" }, "LiteTUI");
   const themeNav = el("button", { class: "settings-nav-item", type: "button" }, "Theme");
   const aboutNav = el("button", { class: "settings-nav-item", type: "button" }, "About");
   aboutNav.addEventListener("click", () => void openAbout());
   const show = (nav: HTMLElement, render: (c: HTMLElement) => Promise<void>): void => {
-    for (const n of [liteTuiNav, themeNav]) n.classList.toggle("on", n === nav);
+    for (const n of [safetyNav, liteTuiNav, themeNav]) n.classList.toggle("on", n === nav);
     void render(content);
   };
+  safetyNav.addEventListener("click", () => show(safetyNav, renderSafety));
   liteTuiNav.addEventListener("click", () => show(liteTuiNav, renderLiteTui));
   themeNav.addEventListener("click", () => show(themeNav, renderTheme));
   const closeBtn = el("button", { class: "dialog-close", type: "button", "aria-label": "Close" }, "×");
@@ -100,12 +105,76 @@ export function openSettings(): void {
   const panel = el(
     "div",
     { class: "settings-panel", role: "dialog", "aria-modal": "true" },
-    el("nav", { class: "settings-nav" }, el("div", { class: "settings-title" }, "Settings"), liteTuiNav, themeNav, el("div", { class: "spacer" }), aboutNav),
+    el("nav", { class: "settings-nav" }, el("div", { class: "settings-title" }, "Settings"), safetyNav, liteTuiNav, themeNav, el("div", { class: "spacer" }), aboutNav),
     content,
     closeBtn,
   );
   open(panel);
-  void renderLiteTui(content);
+  void renderSafety(content);
+}
+
+// -- Settings: Safety (what LiteHands may do without asking) ------------------------
+
+async function renderSafety(content: HTMLElement): Promise<void> {
+  content.replaceChildren(el("div", { class: "dim" }, "Reading the settings…"));
+  let modes: Modes | null | undefined;
+  try {
+    modes = (await getState()).modes;
+  } catch (e) {
+    content.replaceChildren(el("div", { class: "err" }, `The settings could not be read: ${String(e)}`));
+    return;
+  }
+  if (!modes) {
+    content.replaceChildren(el("div", { class: "err" }, "The app did not say how it is set."));
+    return;
+  }
+  const status = el("div", { class: "theme-status dim" });
+  const save = async (patch: Record<string, unknown>): Promise<void> => {
+    try {
+      const r = await postMode(patch);
+      if (!r.ok) status.textContent = `Not changed: ${r.error ?? ""}`;
+      else await renderSafety(content);
+    } catch (e) {
+      status.textContent = `Not changed: ${String(e)}`;
+    }
+  };
+
+  const listen = el(
+    "select",
+    {},
+    el("option", { value: "off" }, "Off: the microphone is closed"),
+    el("option", { value: "always" }, "Always: open, LiteHands listens all the time"),
+    el("option", { value: "ptt" }, "PTT: open, it listens only while you hold Right-Ctrl"),
+  );
+  listen.value = modes.listen;
+  listen.addEventListener("change", () => void save({ listen: listen.value }));
+
+  const act = el(
+    "select",
+    {},
+    el("option", { value: "confirm" }, "Confirm: every action waits for your yes"),
+    el("option", { value: "auto" }, "Auto: it acts without asking"),
+  );
+  act.value = modes.act;
+  act.addEventListener("change", () => void save({ act: act.value }));
+
+  const folder = el("input", { type: "text", class: "path", value: modes.work_folder ?? "", placeholder: "No folder named: it asks for every file", spellcheck: "false" });
+  folder.addEventListener("change", () => void save({ work_folder: folder.value.trim() || null }));
+
+  content.replaceChildren(
+    el("h2", {}, "Safety"),
+    el("p", { class: "dim" }, "LiteHands works your mouse and keyboard, and it can run commands and read and write files. Here you say what it may do without asking you."),
+    el("h3", {}, "Microphone"),
+    el("div", { class: "theme-row" }, el("label", {}, "Listening"), listen),
+    el("p", { class: "dim small" }, "While the microphone is open, anything said in the room can be taken as a task. The strip at the top always shows whether it is open."),
+    el("h3", {}, "Before it acts"),
+    el("div", { class: "theme-row" }, el("label", {}, "Actions"), act),
+    el("p", { class: "dim small" }, "Confirm: every click, every typed text and every command is shown, a command in full, and nothing happens until you say yes. Auto: LiteHands clicks, types and runs commands without asking you first. In Auto it still asks before a command that deletes, writes or moves files, fetches from the internet or changes Windows, before a button that says Send, Pay or Delete, and before it opens a file outside your folder. A command can still read files on this PC. That check is a help and can miss things; Confirm is the safe setting."),
+    el("h3", {}, "Your folder"),
+    el("div", { class: "theme-row" }, el("label", {}, "Folder for LiteHands' own files"), folder),
+    el("p", { class: "dim small" }, "LiteHands opens and saves files in this folder without asking about the file. For a file anywhere else it asks first, in every setting: what it reads is sent to the model. Leave it empty and it asks for every file. This holds for files it opens itself; a command it runs can still read files elsewhere."),
+    status,
+  );
 }
 
 // -- Settings: LiteTUI (it does the tool calls) ------------------------------------
@@ -137,7 +206,7 @@ async function renderLiteTui(content: HTMLElement): Promise<void> {
     : el(
         "div",
         { class: "litetui-missing" },
-        el("p", {}, "LiteTUI is not installed. LiteHands does not install it for you. Install it with:"),
+        el("p", {}, "LiteTUI is not installed. You do not need it: without it LiteHands does every task on the screen. LiteTUI is a Python package, so it needs Python on this PC. If you have Python, install it with:"),
         el("code", {}, s.install_command),
         el("div", {}, get),
       );

@@ -9,9 +9,7 @@ import {
   Pending,
   State,
   fetchFrame,
-  getLiteTui,
   getState,
-  openTarget,
   openEvents,
   postConfirm,
   postHalt,
@@ -36,6 +34,9 @@ const haltBtn = $<HTMLButtonElement>("halt-btn");
 const statusDot = $<HTMLElement>("status-dot");
 const backendSelect = $<HTMLSelectElement>("backend-select");
 const hardStep = $<HTMLInputElement>("hard-step");
+const listenOff = $<HTMLButtonElement>("listen-off");
+const micState = $<HTMLElement>("mic-state");
+const autoBanner = $<HTMLElement>("auto-banner");
 const listenAlways = $<HTMLButtonElement>("listen-always");
 const listenPtt = $<HTMLButtonElement>("listen-ptt");
 const actAuto = $<HTMLButtonElement>("act-auto");
@@ -90,6 +91,13 @@ function actionLine(text: string, cls = ""): void {
 
 function renderModes(): void {
   if (!modes) return;
+  listenOff.classList.toggle("on", modes.listen === "off");
+  // Always in sight: whether the microphone is open.
+  const micOn = modes.listen !== "off";
+  micState.classList.toggle("on", micOn);
+  micState.classList.toggle("off", !micOn);
+  micState.textContent = micOn ? "Microphone ON" : "Microphone off";
+  autoBanner.hidden = modes.act !== "auto";
   listenAlways.classList.toggle("on", modes.listen === "always");
   listenPtt.classList.toggle("on", modes.listen === "ptt");
   actAuto.classList.toggle("on", modes.act === "auto");
@@ -156,9 +164,7 @@ function onEntry(e: LogEntry): void {
       renderStatus(false);
       actionLine(`resumed (${String(e.data["source"] ?? "")})`, "dim");
       break;
-    case "litetui_missing":
-      void refreshLiteTui();
-      break;
+
     case "task_rejected":
       actionLine(`task refused: ${String(e.data["error"] ?? "")}`, "err");
       break;
@@ -192,21 +198,6 @@ function onEntry(e: LogEntry): void {
   }
 }
 
-// -- LiteTUI (it does the tool calls) ---------------------------------------------
-
-const liteTuiBanner = $<HTMLElement>("litetui-banner");
-$<HTMLButtonElement>("litetui-get").addEventListener("click", () => void openTarget("litetui"));
-
-/** Not installed: say so and link the install. LiteHands never installs it. */
-async function refreshLiteTui(): Promise<void> {
-  try {
-    const s = await getLiteTui();
-    liteTuiBanner.hidden = s.found || !s.enabled;
-    $<HTMLElement>("litetui-install").textContent = s.install_command;
-  } catch {
-    // An older app without the route: no banner.
-  }
-}
 
 // -- thumbnails ----------------------------------------------------------------
 
@@ -357,6 +348,8 @@ $<HTMLButtonElement>("settings-btn").addEventListener("click", openSettings);
 const openParam = new URLSearchParams(location.search).get("open");
 if (openParam === "settings") openSettings();
 else if (openParam === "about") void openAbout();
+listenOff.addEventListener("click", () => void applyMode({ listen: "off" }));
+$<HTMLButtonElement>("auto-ask").addEventListener("click", () => void applyMode({ act: "confirm" }));
 listenAlways.addEventListener("click", () => void applyMode({ listen: "always" }));
 listenPtt.addEventListener("click", () => void applyMode({ listen: "ptt" }));
 actAuto.addEventListener("click", () => void applyMode({ act: "auto" }));
@@ -393,7 +386,6 @@ bubble(
 );
 void (async () => {
   await refreshState();
-  void refreshLiteTui();
   connectEvents();
   // Poll state (cheap) to notice restarts; frames at the capture cadence.
   window.setInterval(() => void refreshState(), 5000);

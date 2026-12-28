@@ -295,6 +295,40 @@ footer {
 }
 /* -- LiteTUI missing: it does the tool calls; we say so and link it -- */
 
+.mic {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mic.on {
+  color: #fff;
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+#auto-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: #2a1716;
+  border-bottom: 1px solid var(--danger);
+  color: var(--text);
+  font-size: 13px;
+}
+
+#auto-banner[hidden] {
+  display: none;
+}
+
+#auto-banner span {
+  flex: 1;
+}
+
 #litetui-banner {
   display: flex;
   align-items: center;
@@ -337,6 +371,7 @@ footer {
 
 .theme-row input.path {
   font-family: Consolas, monospace;
+  flex: 1 1 280px;
 }
 
 /* -- confirm bar: the action waiting for a yes (amber, like its overlay ring) -- */

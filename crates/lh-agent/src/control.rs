@@ -40,7 +40,7 @@ pub type TaskHandler = Arc<dyn Fn(String, String) -> Result<(), String> + Send +
 /// Strings, not enums: the API stays a JSON contract the app's enums map to.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModeSnapshot {
-    /// "always" | "ptt" (lh-voice ListenMode).
+    /// "off" (the microphone is not open) | "always" | "ptt" (lh-voice ListenMode).
     pub listen: String,
     /// "auto" | "confirm" (lh-act Mode).
     pub act: String,
@@ -51,6 +51,10 @@ pub struct ModeSnapshot {
     /// "video" | "screenshots" (motion::Vision): what a task's turns carry.
     #[serde(default = "video")]
     pub vision: String,
+    /// The folder the user named for LiteHands' own files; a file anywhere
+    /// else asks first, in every mode.
+    #[serde(default)]
+    pub work_folder: Option<String>,
 }
 
 fn video() -> String {
@@ -90,7 +94,15 @@ pub struct Controls {
     pub version: Option<String>,
     /// Routes the app serves beyond these (theme, about, open, update).
     pub extra: Option<ExtraRoutes>,
+    /// The modes as they are NOW, for `/state`. Without it `/state` serves the
+    /// copy kept from the last `POST /mode`, which a change made elsewhere
+    /// (the tray) never reaches: the window then showed the old mode again
+    /// within five seconds, "Microphone off" while it was open.
+    pub modes: Option<ModesProvider>,
 }
+
+/// The app's modes as they are now.
+pub type ModesProvider = Arc<dyn Fn() -> ModeSnapshot + Send + Sync>;
 
 /// An extra route's answer.
 pub struct Reply {
@@ -533,7 +545,9 @@ fn state_snapshot(state: &ServerState) -> serde_json::Value {
         "port": state.port,
         "log_path": state.log.path().display().to_string(),
     });
-    if let Some(modes) = state.modes.lock().unwrap().clone() {
+    // The app's own word when it gives one; the kept copy otherwise.
+    let live = state.controls.modes.as_ref().map(|now| now());
+    if let Some(modes) = live.or_else(|| state.modes.lock().unwrap().clone()) {
         v["modes"] = serde_json::to_value(modes).unwrap_or_default();
     }
     if let Some(provider) = &state.frame_provider {
@@ -767,6 +781,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A mode changed outside the API (the tray does that) must show in
+    /// `/state`. Up to 2.0.0 `/state` served a copy from the last `POST /mode`:
+    /// after "Listen: Always" from the tray the window showed "off" again.
+    #[test]
+    fn state_serves_the_modes_as_they_are_now_not_a_kept_copy() {
+        let dir = std::env::temp_dir().join("lh-agent-control-live-modes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Arc::new(Log::open_at("control-live-modes", &dir).unwrap());
+        let safety = Safety::new(log.clone(), Some("t-live".into()));
+        let handler: TaskHandler = Arc::new(|_, _| Ok(()));
+        let start = ModeSnapshot {
+            listen: "off".into(),
+            act: "confirm".into(),
+            backend: "basalt".into(),
+            hard_step_claude: false,
+            vision: "video".into(), work_folder: None,
+        };
+        // The app's state, which the tray changes without the API knowing.
+        let app = Arc::new(Mutex::new(start.clone()));
+        let now = app.clone();
+        let controls = Controls { modes: Some(Arc::new(move || now.lock().unwrap().clone())), ..Controls::default() };
+        let mut api = ControlApi::start_full(log, safety, handler, Some(start), None, None, 0, Some(dir.join("token")), controls).unwrap();
+        let (port, token) = (api.port(), api.token().to_string());
+        let listen = || {
+            let (status, body) = http(port, "GET /state HTTP/1.1", Some(&token), "");
+            assert_eq!(status, 200);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["modes"]["listen"].clone()
+        };
+        assert_eq!(listen(), json!("off"));
+        app.lock().unwrap().listen = "always".into();
+        assert_eq!(listen(), json!("always"), "the microphone was opened from the tray: /state says so");
+        api.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// T5.3 additions: /mode applies via the injected setter, /state carries
     /// modes + monitors, /frame serves provider bytes, OPTIONS preflights.
     #[test]
@@ -784,7 +834,7 @@ mod tests {
             act: "auto".into(),
             backend: "basalt".into(),
             hard_step_claude: false,
-            vision: "video".into(),
+            vision: "video".into(), work_folder: None,
         }));
         let modes2 = modes.clone();
         let setter: ModeSetter = Arc::new(move |body| {
@@ -817,7 +867,7 @@ mod tests {
                 act: "auto".into(),
                 backend: "basalt".into(),
                 hard_step_claude: false,
-                vision: "video".into(),
+                vision: "video".into(), work_folder: None,
             }),
             Some(setter),
             Some(Arc::new(FakeFrames)),
@@ -916,6 +966,7 @@ mod tests {
             extra: Some(Arc::new(|m, p, body| {
                 (m == "POST" && p == "/echo").then(|| Reply { status: 200, content_type: "image/png", body: body.to_vec() })
             })),
+            modes: None,
         };
         let mut api = ControlApi::start_full(
             log, safety.clone(), Arc::new(|_, _| Ok(())), None, None, None, 0, Some(dir.join("token")), controls,

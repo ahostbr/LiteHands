@@ -11,7 +11,11 @@
 //! Confirm mode (T3.5/D6): input actions gate inside `ActionRunner`; the
 //! side-effecting tools that are not input actions (run_command, open_app,
 //! open_url, write_file) gate here through `ActionRunner::wait_for_confirm`.
-//! read_file and draw touch nothing and never gate.
+//! draw touches nothing and never gates.
+//!
+//! Asked in EVERY mode, Auto included (`wait_for_confirm_because`): a command
+//! the command check finds nasty (`lh_act::risk::command_risk`), and a file
+//! read or written outside the folder the user named (`ActionRunner::file_risk`).
 //!
 //! Every executed tool's own act lines are logged by lh-act (WS3); the loop
 //! adds one model-stage `tool_call` line per call (name + outcome).
@@ -334,7 +338,8 @@ fn execute_inner(
         "run_command" => {
             let command = text(&args, "command")?;
             runner.check_command(&command)?;
-            gate("run_command", format!("run {command}"))?;
+            // The whole command is shown; a nasty one asks in Auto too.
+            runner.wait_for_confirm_because("run_command", &format!("run {command}"), lh_act::risk::command_risk(&command))?;
             let cwd = args.get("cwd").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
             let timeout_s = args
                 .get("timeout_s")
@@ -357,7 +362,7 @@ fn execute_inner(
         "open_app" => {
             let name = text(&args, "name")?;
             runner.check_command(&name)?;
-            gate("open_app", format!("open {name}"))?;
+            runner.wait_for_confirm_because("open_app", &format!("open {name}"), lh_act::risk::command_risk(&name))?;
             tools.open_app(&name).map(ok)
         }
         "open_url" => {
@@ -367,10 +372,19 @@ fn execute_inner(
             tools.open_url(&url).map(ok)
         }
         "focus_window" => runner.focus_window(&text(&args, "title")?).map(|t| format!("ok: {t:?} is in front")),
-        "read_file" => tools.read_file(Path::new(&text(&args, "path")?)).map(cap),
+        "read_file" => {
+            let path = text(&args, "path")?;
+            // Inside the user's own folder a read never asks; anywhere else it
+            // asks in every mode: what is read goes to the model's server.
+            if let Some(why) = runner.file_risk(Path::new(&path)) {
+                runner.wait_for_confirm_because("read_file", &format!("read {path}"), Some(why))?;
+            }
+            tools.read_file(Path::new(&path)).map(cap)
+        }
         "write_file" => {
             let (path, content) = (text(&args, "path")?, text(&args, "content")?);
-            gate("write_file", format!("write {path}"))?;
+            let exists = if Path::new(&path).exists() { " (it exists and will be overwritten)" } else { "" };
+            runner.wait_for_confirm_because("write_file", &format!("write {path}{exists}"), runner.file_risk(Path::new(&path)))?;
             tools.write_file(Path::new(&path), &content).map(ok)
         }
         other => Err(format!("unknown tool: {other}")),
@@ -528,6 +542,79 @@ mod tests {
         let not_json = ToolCall { id: "c".into(), name: "point".into(), arguments: "{oops".into() };
         assert!(execute_tool(&runner, &tools, &s, &not_json).starts_with("error:"));
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-err"));
+    }
+
+    /// 2.0.0 handed every command straight to PowerShell in Auto. A nasty one
+    /// now waits for a yes there too, and without one it is not run.
+    #[test]
+    fn a_nasty_command_waits_for_a_yes_in_auto_mode_and_is_not_run_without_one() {
+        let (runner, tools, _backend) = harness("nasty", Mode::Auto);
+        runner.set_risk_wait(std::time::Duration::from_millis(150));
+        let dir = std::env::temp_dir().join("lh-agent-toolset-nasty-victim");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), "keep").unwrap();
+        let command = format!("Remove-Item -Recurse -Force '{}'", dir.display());
+        let out = execute_tool(&runner, &tools, &[], &call("run_command", json!({ "command": command })));
+        assert!(out.starts_with("error:") && out.contains("no answer within"), "{out}");
+        assert!(out.contains("needs your yes: it deletes a folder with everything in it"), "{out}");
+        assert!(out.contains(&command), "the whole command is shown: {out}");
+        assert!(dir.join("keep.txt").is_file(), "the command did not run");
+        let out = execute_tool(&runner, &tools, &[], &call("open_app", json!({ "name": "shutdown /s /t 0" })));
+        assert!(out.contains("needs your yes"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-nasty"));
+    }
+
+    /// 2.0.0 read any file in any mode and wrote any file in Auto.
+    #[test]
+    fn files_outside_the_named_folder_ask_in_every_mode_and_inside_they_do_not() {
+        let (runner, tools, _backend) = harness("files", Mode::Auto);
+        runner.set_risk_wait(std::time::Duration::from_millis(150));
+        let base = std::env::temp_dir().join("lh-agent-toolset-files-data");
+        let _ = std::fs::remove_dir_all(&base);
+        let (mine, other) = (base.join("mine"), base.join("other"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret.txt"), "the secret").unwrap();
+        let path = |p: &std::path::Path| p.display().to_string();
+        let read = |p: String| execute_tool(&runner, &tools, &[], &call("read_file", json!({ "path": p })));
+        let write = |p: String| execute_tool(&runner, &tools, &[], &call("write_file", json!({ "path": p, "content": "new" })));
+
+        // No folder named yet: every file asks.
+        let out = read(path(&other.join("secret.txt")));
+        assert!(out.starts_with("error:") && out.contains("no folder is named"), "{out}");
+        assert!(!out.contains("the secret"), "nothing was read: {out}");
+
+        runner.set_work_folder(Some(mine.clone()));
+        assert_eq!(write(path(&mine.join("note.txt"))), "ok");
+        assert_eq!(read(path(&mine.join("note.txt"))), "new");
+
+        let out = read(path(&other.join("secret.txt")));
+        assert!(out.contains("needs your yes: the file is outside your folder") && !out.contains("the secret"), "{out}");
+        // A path that only looks as if it were inside.
+        let out = read(path(&mine.join("..").join("other").join("secret.txt")));
+        assert!(out.contains("outside your folder") && !out.contains("the secret"), "{out}");
+        let out = write(path(&other.join("secret.txt")));
+        assert!(out.contains("outside your folder") && out.contains("will be overwritten"), "{out}");
+        assert_eq!(std::fs::read_to_string(other.join("secret.txt")).unwrap(), "the secret", "not overwritten");
+        let out = write(path(&other.join("new.txt")));
+        assert!(out.contains("outside your folder"), "{out}");
+        assert!(!other.join("new.txt").exists());
+
+        // With the user's yes it goes through.
+        let yes = runner.clone();
+        let answering = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !yes.confirm() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        runner.set_risk_wait(std::time::Duration::from_secs(5));
+        assert_eq!(read(path(&other.join("secret.txt"))), "the secret");
+        answering.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("lh-agent-toolset-files"));
     }
 
     #[test]

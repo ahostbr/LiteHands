@@ -11,13 +11,15 @@
   <header id="mode-strip">
     <div class="strip-group">
       <span class="strip-label">Listen</span>
-      <button id="listen-always" class="toggle" type="button">Always</button>
-      <button id="listen-ptt" class="toggle" type="button">PTT</button>
+      <button id="listen-off" class="toggle" type="button" title="The microphone is closed. LiteHands hears nothing; type what you want.">Off</button>
+      <button id="listen-always" class="toggle" type="button" title="The microphone is open and LiteHands listens all the time.">Always</button>
+      <button id="listen-ptt" class="toggle" type="button" title="The microphone is open; LiteHands listens only while you hold Right-Ctrl.">PTT</button>
+      <span id="mic-state" class="mic off">Microphone off</span>
     </div>
     <div class="strip-group">
       <span class="strip-label">Act</span>
-      <button id="act-auto" class="toggle" type="button">Auto</button>
-      <button id="act-confirm" class="toggle" type="button">Confirm</button>
+      <button id="act-confirm" class="toggle" type="button" title="LiteHands shows every action, every command in full, and waits for your yes.">Confirm</button>
+      <button id="act-auto" class="toggle" type="button" title="LiteHands clicks, types and runs commands without asking you first. It still asks before commands that delete, write or download, and before opening files outside your folder. A command can still read files on this PC.">Auto</button>
     </div>
     <div class="strip-group">
       <span class="strip-label">Vision</span>
@@ -43,10 +45,9 @@
     </div>
   </header>
 
-  <div id="litetui-banner" hidden>
-    <span>LiteTUI is not installed. LiteHands uses it for tool calls (files, shell, web) and works the screen only when it must; without it, every task is done on the screen.</span>
-    <code id="litetui-install"></code>
-    <button id="litetui-get" class="link" type="button">Get LiteTUI</button>
+  <div id="auto-banner" hidden>
+    <span>Auto is on: LiteHands clicks, types and runs commands without asking you first. It still asks before commands that delete, write or download, and before opening files outside your folder. A command can still read files on this PC.</span>
+    <button id="auto-ask" class="link" type="button">Switch to Confirm</button>
   </div>
 
   <div id="confirm-bar" hidden>

@@ -200,6 +200,9 @@ pub struct ActionRunner {
     risk_wait: Mutex<Duration>,
     /// Live runs: the user's own input pauses the run.
     human: RwLock<Option<Arc<crate::human::HumanWatch>>>,
+    /// The folder the user has named for LiteHands' own reading and writing.
+    /// A file anywhere else asks first, in every mode. None: every file asks.
+    work_folder: RwLock<Option<std::path::PathBuf>>,
 }
 
 impl ActionRunner {
@@ -225,7 +228,56 @@ impl ActionRunner {
             request: RwLock::new(String::new()),
             risk_wait: Mutex::new(RISK_WAIT),
             human: RwLock::new(None),
+            work_folder: RwLock::new(None),
         })
+    }
+
+    /// Name (or un-name) the folder in which files are read and written
+    /// without asking.
+    pub fn set_work_folder(&self, folder: Option<std::path::PathBuf>) {
+        *self.work_folder.write().unwrap() = folder;
+    }
+
+    /// Why touching `path` needs the user's yes: it lies outside the folder
+    /// they named (or they named none). `None` inside that folder.
+    ///
+    /// The path is resolved first (`..`, links, short names), so a path that
+    /// only looks as if it were inside does not pass. A file that does not
+    /// exist yet is judged by the folder it would be made in.
+    pub fn file_risk(&self, path: &std::path::Path) -> Option<String> {
+        let folder = self.work_folder.read().unwrap().clone();
+        let Some(folder) = folder.and_then(|f| f.canonicalize().ok()) else {
+            return Some("no folder is named for LiteHands' own files".into());
+        };
+        let resolved = path.canonicalize().ok().or_else(|| {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+            Some(parent.canonicalize().ok()?.join(path.file_name()?))
+        });
+        match resolved {
+            Some(p) if p.starts_with(&folder) => None,
+            _ => Some(format!("the file is outside your folder {}", folder.display())),
+        }
+    }
+
+    /// The gate for a tool step with a risk already found (a nasty command, a
+    /// file outside the user's folder). With a reason it waits for a yes in
+    /// EVERY mode, in Auto [`RISK_WAIT`] at most; without one it is
+    /// [`ActionRunner::wait_for_confirm`].
+    pub fn wait_for_confirm_because(&self, kind: &str, summary: &str, reason: Option<String>) -> Result<(), String> {
+        let Some(reason) = reason else {
+            return self.wait_for_confirm(kind, summary);
+        };
+        let data = json!({ "kind": kind, "reason": reason, "mode": format!("{:?}", self.mode()) });
+        let _ = match &self.task_id {
+            Some(task_id) => self.log.emit_task(task_id, Stage::Task, "risk_confirm", data),
+            None => self.log.emit(Stage::Task, "risk_confirm", data),
+        };
+        let summary = format!("{summary} (needs your yes: {reason})");
+        let within = match self.mode() {
+            Mode::Confirm => None,
+            Mode::Auto => Some(*self.risk_wait.lock().unwrap()),
+        };
+        self.confirm_wait(kind, summary, None, within)
     }
 
     /// Another wait for a risky step's yes in Auto mode (tests).

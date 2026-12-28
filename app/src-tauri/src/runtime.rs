@@ -55,7 +55,7 @@ pub struct AppSettings {
     pub model: Option<String>,
     /// T5.2 hard-step switch (off by default).
     pub hard_step_claude: bool,
-    /// always | ptt
+    /// off | always | ptt. Off: the microphone is not opened at all.
     pub listen: String,
     /// auto | confirm
     pub act: String,
@@ -74,6 +74,10 @@ pub struct AppSettings {
     /// Tasks go to LiteTUI's tools first; the screen loop is the last resort.
     #[serde(default)]
     pub litetui: crate::litetui::LiteTuiSettings,
+    /// The folder the user named for LiteHands' own reading and writing; a
+    /// file anywhere else asks first, in every mode. None: every file asks.
+    #[serde(default)]
+    pub work_folder: Option<String>,
 }
 
 fn default_vision() -> String {
@@ -107,11 +111,20 @@ impl Default for AppSettings {
             video_max_frames: default_video_max_frames(),
             theme: crate::theme::ThemeSettings::default(),
             litetui: crate::litetui::LiteTuiSettings::default(),
+            work_folder: None,
         }
     }
 }
 
 impl AppSettings {
+    /// What a NEW user starts with, when there is no settings file yet: the
+    /// microphone stays off until they switch it on, and every action asks
+    /// first. Auto is their own choice. A settings file that is there already
+    /// is never changed by this (Sentinel e16cf09d, 2026-12-28).
+    pub fn for_new_user() -> Self {
+        Self { listen: "off".into(), act: "confirm".into(), ..Self::default() }
+    }
+
     pub fn path() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -119,13 +132,13 @@ impl AppSettings {
         base.join("LiteHands").join("settings.json")
     }
 
-    /// Load, or the defaults when the file is missing/corrupt (a corrupt
-    /// file must not brick the app; the caller logs the difference).
+    /// Load, or a new user's settings when the file is missing/corrupt (a
+    /// corrupt file must not brick the app; the caller logs the difference).
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str::<AppSettings>(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_else(Self::for_new_user)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -674,6 +687,12 @@ pub struct Runtime {
     overlay: Mutex<Option<Arc<lh_act::overlay::OverlaySurface>>>,
     /// The LiteHands agent in LiteTUI: tools first.
     pub litetui: Arc<crate::litetui::LiteTui>,
+    /// Whether this start may open the microphone at all (never headless,
+    /// never with `--no-voice`). The app shell says so before any mode change.
+    voice_allowed: AtomicBool,
+    /// The reply voice, once built: kept while the microphone is switched off
+    /// and on again, so its thread and its halt hook exist only once.
+    tts: Mutex<Option<Arc<dyn lh_voice::tts::TtsBackend>>>,
 }
 
 impl Runtime {
@@ -717,6 +736,7 @@ impl Runtime {
             None,
             parse_act(&settings.act),
         );
+        runner.set_work_folder(settings.work_folder.as_deref().map(PathBuf::from));
         let tools = Tools::new(log.clone(), safety.clone(), None, launcher);
         let busy = Arc::new(AtomicBool::new(false));
         let stream: StreamSlot = Arc::new(Mutex::new(None));
@@ -744,7 +764,20 @@ impl Runtime {
             lane: Mutex::new(lh_agent::lane::Lane::default()),
             overlay: Mutex::new(None),
             litetui,
+            voice_allowed: AtomicBool::new(false),
+            tts: Mutex::new(None),
         }))
+    }
+
+    /// RUNTIME ONLY: this start may open the microphone when listening is on
+    /// (the app shell calls it for a window or tray start, never headless).
+    pub fn allow_voice(&self) {
+        self.voice_allowed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the microphone is open now.
+    pub fn microphone_open(&self) -> bool {
+        self.voice_tx.lock().unwrap().is_some()
     }
 
     /// Idea #4: act on a spoken exact phrase without the model. True when
@@ -798,22 +831,30 @@ impl Runtime {
             backend: s.backend.clone(),
             hard_step_claude: s.hard_step_claude,
             vision: s.vision.clone(),
+            work_folder: s.work_folder.clone(),
         }
     }
 
     /// The command layer behind `POST /mode` and the tray toggles.
     /// Validate-then-apply: nothing is committed unless every piece
     /// succeeds (a failed backend rebuild leaves the old loop in place).
-    pub fn apply_mode(&self, body: Value) -> Result<ModeSnapshot, String> {
+    pub fn apply_mode(self: &Arc<Self>, body: Value) -> Result<ModeSnapshot, String> {
         // 1. Parse into a candidate without touching live state.
         let candidate = {
             let s = self.settings.lock().unwrap().clone();
             let mut c = s.clone();
             if let Some(v) = body.get("listen").and_then(Value::as_str) {
-                if v != "always" && v != "ptt" {
-                    return Err(format!("listen must be always|ptt, got {v}"));
+                if v != "off" && v != "always" && v != "ptt" {
+                    return Err(format!("listen must be off|always|ptt, got {v}"));
                 }
                 c.listen = v.to_string();
+            }
+            if let Some(v) = body.get("work_folder") {
+                c.work_folder = match v.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                    None => None,
+                    Some(p) if Path::new(p).is_dir() => Some(p.to_string()),
+                    Some(p) => return Err(format!("{p} is not a folder on this PC")),
+                };
             }
             if let Some(v) = body.get("act").and_then(Value::as_str) {
                 if v != "auto" && v != "confirm" {
@@ -854,6 +895,17 @@ impl Runtime {
             *self.loop_cell.write().unwrap() = Arc::new(new_loop);
         }
 
+        // 2b. Listening switched on: open the microphone FIRST, so a PC
+        //     without one says so and the mode stays as it was.
+        if old.listen != candidate.listen
+            && candidate.listen != "off"
+            && self.voice_allowed.load(Ordering::SeqCst)
+            && !self.microphone_open()
+        {
+            self.start_voice_as(self.clone(), &candidate.listen)?;
+            let _ = self.log.emit(Stage::Voice, "voice_started", json!({ "listen": candidate.listen }));
+        }
+
         // 3. Commit settings + side effects.
         {
             let mut s = self.settings.lock().unwrap();
@@ -861,6 +913,9 @@ impl Runtime {
         }
         if old.act != candidate.act {
             self.runner.set_mode(parse_act(&candidate.act));
+        }
+        if old.work_folder != candidate.work_folder {
+            self.runner.set_work_folder(candidate.work_folder.as_deref().map(PathBuf::from));
         }
         // Read by every loop at its next task's start.
         *self.vision.lock().unwrap() = vision_of(&candidate);
@@ -874,7 +929,11 @@ impl Runtime {
                 lh_act::ptt_hook::hook::uninstall();
                 self.ptt_installed.store(false, Ordering::SeqCst);
             }
-            if let Some(tx) = self.voice_tx.lock().unwrap().clone() {
+            if candidate.listen == "off" {
+                // Off closes the microphone, it does not just stop listening.
+                self.stop_voice();
+                let _ = self.log.emit(Stage::Voice, "voice_stopped", json!({ "listen": "off" }));
+            } else if let Some(tx) = self.voice_tx.lock().unwrap().clone() {
                 let _ = tx.send(VoiceCommand::SetMode(parse_listen(&candidate.listen)));
             }
         }
@@ -957,7 +1016,7 @@ impl Runtime {
             );
             if cfg.when_missing == "refuse" {
                 return Err(format!(
-                    "LiteTUI is not installed; LiteHands needs it for tool calls. Install it with `{}` ({}).",
+                    "LiteTUI is not installed, and Settings say to refuse a task without it. LiteTUI is a Python package (`{}`, needs Python): {}. Or choose \"Do the whole task on the screen\" in Settings > LiteTUI.",
                     crate::litetui::INSTALL_COMMAND,
                     crate::litetui::INSTALL_URL
                 ));
@@ -1199,17 +1258,53 @@ impl Runtime {
     /// RUNTIME ONLY: opens the real microphone. Never called from tests
     /// (Sentinel WS4 rule); the app shell calls it after deciding the mode.
     pub fn start_voice(&self, rt: Arc<Self>) -> Result<(), String> {
+        let listen = self.settings.lock().unwrap().listen.clone();
+        self.start_voice_as(rt, &listen)
+    }
+
+    /// RUNTIME ONLY: open the microphone and listen in mode `listen` (always
+    /// or ptt). Called at start when listening is on, and when the user
+    /// switches it on.
+    pub fn start_voice_as(&self, rt: Arc<Self>, listen: &str) -> Result<(), String> {
         let capture = CpalCapture::open()?;
         let (cmd_tx, cmd_rx) = channel::<VoiceCommand>();
-        *self.voice_tx.lock().unwrap() = Some(cmd_tx);
-        let voice_settings = {
-            let s = self.settings.lock().unwrap();
-            VoiceSettings {
-                mode: parse_listen(&s.listen),
-                ptt_key: PttKey::RightCtrl,
-                ..Default::default()
-            }
+        let voice_settings = VoiceSettings {
+            mode: parse_listen(listen),
+            ptt_key: PttKey::RightCtrl,
+            ..Default::default()
         };
+        let tts = self.reply_voice()?;
+
+        let held = self.ptt_held.clone();
+        let log = self.log.clone();
+        let safety = self.safety.clone();
+        let sink = Arc::new(VoiceSink { rt, local_lane: true }) as Arc<dyn TurnSink>;
+        let stt = Arc::new(WhisperCpp::new()) as Arc<dyn SttTransport>;
+        // Session (and its WebRTC VAD handle) is deliberately NOT Send (WS4
+        // design), so it is constructed ON the thread that uses it.
+        std::thread::Builder::new()
+            .name("lh-voice".into())
+            .spawn(move || {
+                let session = Session::new(log.clone(), safety, voice_settings, stt, tts, sink, {
+                    let held = held.clone();
+                    Arc::new(move || held.load(Ordering::SeqCst))
+                        as Arc<dyn Fn() -> bool + Send + Sync>
+                });
+                voice_loop(session, capture, cmd_rx, log)
+            })
+            .map_err(|e| format!("voice thread: {e}"))?;
+        // Only now: a sender in the slot means the microphone is open.
+        *self.voice_tx.lock().unwrap() = Some(cmd_tx);
+        Ok(())
+    }
+
+    /// The reply voice with its thread and the "Stopped." on a halt. Built at
+    /// the first call and kept: switching the microphone off and on again
+    /// must not add a second speaker or a second halt hook.
+    fn reply_voice(&self) -> Result<Arc<dyn lh_voice::tts::TtsBackend>, String> {
+        if let Some(tts) = self.tts.lock().unwrap().clone() {
+            return Ok(tts);
+        }
         // LiteSuite's Voice API when it answers its health check, SAPI
         // otherwise (before, SAPI was used only when no speaker existed).
         let tts = lh_voice::tts::build_backend()?;
@@ -1236,26 +1331,8 @@ impl Runtime {
             speaker.stop();
             let _ = say_tx.send(Say::Announce("Stopped.".to_string()));
         }));
-
-        let held = self.ptt_held.clone();
-        let log = self.log.clone();
-        let safety = self.safety.clone();
-        let sink = Arc::new(VoiceSink { rt, local_lane: true }) as Arc<dyn TurnSink>;
-        let stt = Arc::new(WhisperCpp::new()) as Arc<dyn SttTransport>;
-        // Session (and its WebRTC VAD handle) is deliberately NOT Send (WS4
-        // design), so it is constructed ON the thread that uses it.
-        std::thread::Builder::new()
-            .name("lh-voice".into())
-            .spawn(move || {
-                let session = Session::new(log.clone(), safety, voice_settings, stt, tts, sink, {
-                    let held = held.clone();
-                    Arc::new(move || held.load(Ordering::SeqCst))
-                        as Arc<dyn Fn() -> bool + Send + Sync>
-                });
-                voice_loop(session, capture, cmd_rx, log)
-            })
-            .map_err(|e| format!("voice thread: {e}"))?;
-        Ok(())
+        *self.tts.lock().unwrap() = Some(tts.clone());
+        Ok(tts)
     }
 
     /// Send a typed turn to the voice session's turn path (the UI's typed
@@ -1302,10 +1379,11 @@ impl Runtime {
             });
     }
 
-    /// Stop the voice thread (quit command). Idempotent-ish: a dead thread
-    /// just drops the command.
+    /// Stop the voice thread (quit command): it lets go of the microphone.
+    /// The slot is emptied, so the app knows the microphone is closed and a
+    /// later "listen on" opens it again. A dead thread just drops the command.
     pub fn stop_voice(&self) {
-        if let Some(tx) = self.voice_tx.lock().unwrap().clone() {
+        if let Some(tx) = self.voice_tx.lock().unwrap().take() {
             let _ = tx.send(VoiceCommand::Quit);
         }
     }
@@ -1693,5 +1771,62 @@ mod tests {
             BackendKind::ClaudeCli
         );
         assert!(parse_backend_kind("GPT5").is_err());
+    }
+
+    /// Sentinel e16cf09d: a new customer starts with the microphone off and
+    /// with "ask first"; a settings file that is there already stays as it is.
+    #[test]
+    fn a_new_user_starts_safe_and_an_existing_settings_file_is_left_alone() {
+        let dir = std::env::temp_dir().join("lh-app-newuser");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let fresh = AppSettings::load(&path);
+        assert_eq!((fresh.listen.as_str(), fresh.act.as_str()), ("off", "confirm"), "no file yet");
+        assert_eq!(fresh.work_folder, None);
+
+        std::fs::write(&path, b"{not json").unwrap();
+        let broken = AppSettings::load(&path);
+        assert_eq!((broken.listen.as_str(), broken.act.as_str()), ("off", "confirm"), "a broken file");
+
+        // A settings file as 2.0.0 wrote it, with the open settings its owner chose.
+        std::fs::write(
+            &path,
+            r#"{"backend":"basalt","base_url":null,"model":null,"hard_step_claude":false,"listen":"always","act":"auto","control_port":7480,"vision":"auto","video_max_frames":16}"#,
+        )
+        .unwrap();
+        let old = AppSettings::load(&path);
+        assert_eq!((old.listen.as_str(), old.act.as_str()), ("always", "auto"), "his own file is not touched");
+        assert_eq!(parse_act(&fresh.act), Mode::Confirm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listening_off_and_the_named_folder_go_through_the_mode_command() {
+        let (rt, _log, dir) = test_rt("safety-modes");
+        // A test runtime was never told it may use the microphone, so none of
+        // this opens one.
+        assert_eq!(rt.apply_mode(json!({ "listen": "off" })).unwrap().listen, "off");
+        assert!(!rt.microphone_open());
+        assert_eq!(rt.apply_mode(json!({ "listen": "always" })).unwrap().listen, "always");
+        assert!(!rt.microphone_open(), "a test never opens the microphone");
+
+        let missing = dir.join("nope").display().to_string();
+        let err = rt.apply_mode(json!({ "work_folder": missing })).unwrap_err();
+        assert!(err.contains("is not a folder"), "{err}");
+        assert!(rt.runner.file_risk(&dir.join("x.txt")).is_some(), "no folder named: every file asks");
+
+        let named = dir.display().to_string();
+        let snap = rt.apply_mode(json!({ "work_folder": named })).unwrap();
+        assert_eq!(snap.work_folder.as_deref(), Some(dir.display().to_string().as_str()));
+        assert!(rt.runner.file_risk(&dir.join("x.txt")).is_none(), "inside the named folder");
+        assert!(rt.runner.file_risk(Path::new(r"C:\Windows\win.ini")).is_some(), "outside it");
+        assert_eq!(AppSettings::load(&rt.settings_path).work_folder, snap.work_folder, "saved");
+
+        let snap = rt.apply_mode(json!({ "work_folder": null })).unwrap();
+        assert_eq!(snap.work_folder, None);
+        assert!(rt.runner.file_risk(&dir.join("x.txt")).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

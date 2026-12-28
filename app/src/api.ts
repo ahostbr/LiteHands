@@ -14,6 +14,8 @@ export interface Modes {
   hard_step_claude: boolean;
   /** "auto" | "video" | "screenshots": what a task's turns carry of each changed monitor. */
   vision: string;
+  /** The folder named for LiteHands' own files; a file anywhere else asks first. */
+  work_folder?: string | null;
 }
 
 /** An action waiting for a yes (Confirm mode). */
